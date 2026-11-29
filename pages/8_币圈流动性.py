@@ -369,6 +369,7 @@ def _render_fomc_odds() -> None:
     """议息概率。数据在后端 /api/v1/macro/fomc_odds（联邦基金期货 + Kalshi）。"""
     d = fetch_fomc_odds()
     if not d.get("success"):
+        fetch_fomc_odds.clear()
         st.error(f"后端没返回议息概率：{d.get('error')}")
         return
     lt, ms = d["latest"], d["meetings"]
@@ -404,6 +405,42 @@ def _render_fomc_odds() -> None:
     st.caption("两个口径不完全一样：期货只能算出预期利率，再按离哪两个 25bp 档近线性分概率；"
                "Kalshi 是直接押每次会议结果，能看到加 50bp 这种尾部。"
                "累计变动是相对当前有效联邦基金利率。半年以后的期货成交稀，远端数字只当方向参考。")
+
+    layout = dict(height=380, plot_bgcolor="#111", paper_bgcolor="#111", font=dict(color="#ddd", size=13),
+                  legend=dict(orientation="h", y=1.12, x=0), margin=dict(l=60, r=60, t=60, b=40),
+                  hovermode="x unified")
+    hist = d.get("history") or {}
+    fh = hist.get("futures")
+    if fh and fh["dates"]:
+        f = go.Figure()
+        for (m, ys), color in zip(fh["series"].items(), ("#f5a623", "#e74c3c", "#9b59b6")):
+            f.add_trace(go.Scatter(x=fh["dates"], y=ys, name=f"{m} 会后", line=dict(color=color, width=2)))
+        for bp, txt in ((0, "现在"), (25, "+1 次"), (50, "+2 次"), (75, "+3 次")):
+            f.add_hline(y=bp, line=dict(color="#555", width=1, dash="dot"),
+                        annotation_text=txt, annotation_position="right")
+        f.update_yaxes(title_text="比现在高多少 bp", gridcolor="#222", zeroline=False)
+        f.update_xaxes(gridcolor="#222")
+        f.update_layout(title="期货：市场预期的会后利率走势", **layout)
+        st.plotly_chart(f, width="stretch")
+        st.caption(f"纵轴是期货隐含的会后利率减去现在的有效联邦基金利率 {lt['effr']:.2f}%。"
+                   "线在 25 和 50 之间的位置就是概率：比如 41 = 加两次 64%、加一次 36%。"
+                   f"会前利率按 {fh['base']}算。")
+    else:
+        st.warning("期货走势没算出来，看后端日志。")
+
+    kh = hist.get("kalshi") or []
+    if kh:
+        colors = {"降 50+": "#1f6f43", "降 25": "#2ecc71", "不动": "#bbb", "加 25": "#f5a623", "加 50+": "#e74c3c"}
+        for tab, k in zip(st.tabs([f"Kalshi · {k['date']} 议息" for k in kh]), kh):
+            with tab:
+                f = go.Figure()
+                for lab, color in colors.items():
+                    f.add_trace(go.Scatter(x=k["dates"], y=k[lab], name=lab, line=dict(color=color, width=2)))
+                f.update_yaxes(title_text="概率 %", range=[0, 100], gridcolor="#222")
+                f.update_xaxes(gridcolor="#222")
+                f.update_layout(title=f"Kalshi：{k['date']} 议息各结果的概率走势", **layout)
+                st.plotly_chart(f, width="stretch")
+        st.caption("每天收盘时的买卖价中点，五个结果加起来归一到 100%。某一档当天没报价也没成交就沿用前一天。")
 
 
 st.markdown("---")
