@@ -1124,6 +1124,17 @@ def fetch_inflation_rates() -> dict:
         return {"success": False, "error": str(e)}
 
 
+@st.cache_data(ttl=3600)
+def fetch_fomc_odds() -> dict:
+    """逐次议息的市场概率：联邦基金期货换算的累计变动 + Kalshi 五档分布。失败返回 {"success": False, ...}。"""
+    try:
+        r = requests.get(f"{API_BASE_URL}/api/v1/macro/fomc_odds", timeout=60)
+        r.raise_for_status()
+        return r.json()
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
 @st.cache_data(ttl=3600 * 4)
 def fetch_ndx100_pit_relay_timeseries(window: str = "5Y") -> dict:
     """纳指100 PIT 动态池接力图时序：母体 = NASDAQ-100 每月真实历史成分（含退市，2016-01 起，

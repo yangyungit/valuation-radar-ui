@@ -16,7 +16,7 @@ import requests as _requests
 import streamlit as st
 from plotly.subplots import make_subplots
 
-from api_client import fetch_close_series, fetch_inflation_rates
+from api_client import fetch_close_series, fetch_fomc_odds, fetch_inflation_rates
 
 st.set_page_config(page_title="币圈流动性", layout="wide", page_icon="💧")
 
@@ -105,6 +105,7 @@ with st.sidebar:
     if st.button("🔄 清除本页缓存"):
         load_net_liquidity.clear()
         fetch_close_series.clear()
+        fetch_fomc_odds.clear()
         st.rerun()
     st.markdown("---")
     _k = _get_fred_key()
@@ -364,9 +365,54 @@ def _render_inflation_rates(years: int) -> None:
                "白线和红线的差就是绿虚线。")
 
 
+def _render_fomc_odds() -> None:
+    """议息概率。数据在后端 /api/v1/macro/fomc_odds（联邦基金期货 + Kalshi）。"""
+    d = fetch_fomc_odds()
+    if not d.get("success"):
+        st.error(f"后端没返回议息概率：{d.get('error')}")
+        return
+    lt, ms = d["latest"], d["meetings"]
+    st.caption(f"当前目标区间 {lt['range']}% · 有效联邦基金利率 {lt['effr']:.2f}%（{lt['effr_date']}）· "
+               f"期货收盘 {lt['futures_date']} · Kalshi 取于 {lt['kalshi_time']}")
+
+    def _fmt_cum(p):
+        if not p:
+            return "—"
+        return " · ".join(f"{k}bp {v:.0f}%" for k, v in sorted(p.items(), key=lambda kv: -kv[1]))
+
+    nxt = ms[0]
+    k0 = nxt["kalshi"] or {}
+    top = max(nxt["cum_probs"].items(), key=lambda kv: kv[1]) if nxt["cum_probs"] else None
+    c1, c2, c3 = st.columns(3)
+    c1.metric("下次议息", nxt["date"])
+    c2.metric("期货口径", f"{top[0]}bp {top[1]:.1f}%" if top else "—",
+              help="联邦基金期货按 CME FedWatch 的算法换算，和 FedWatch 页面同口径")
+    c3.metric("Kalshi 口径", f"加 25 {k0.get('加 25', 0):.1f}%",
+              help=" · ".join(f"{k} {v:.1f}%" for k, v in k0.items()))
+
+    rows = []
+    for m in ms:
+        k = m["kalshi"] or {}
+        rows.append({
+            "议息日": m["date"],
+            "期货隐含会后利率 %": m["implied_rate"],
+            "本次预期变动 bp": m["change_bp"],
+            "累计变动（期货）": _fmt_cum(m["cum_probs"]),
+            **{f"Kalshi {lab}": k.get(lab) for lab in ("降 50+", "降 25", "不动", "加 25", "加 50+")},
+        })
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    st.caption("两个口径不完全一样：期货只能算出预期利率，再按离哪两个 25bp 档近线性分概率；"
+               "Kalshi 是直接押每次会议结果，能看到加 50bp 这种尾部。"
+               "累计变动是相对当前有效联邦基金利率。半年以后的期货成交稀，远端数字只当方向参考。")
+
+
 st.markdown("---")
 st.subheader("通胀与利率")
 _render_inflation_rates(years)
+
+st.markdown("---")
+st.subheader("议息概率")
+_render_fomc_odds()
 
 with st.expander("这页怎么读 / 数据口径"):
     st.markdown(f"""
