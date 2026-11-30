@@ -57,6 +57,10 @@ tail_from = d.get("yf_tail_from")
 if d.get("source") == "yfinance":
     st.warning("这只不在美国上市，Sharadar 没有，基本面来自 yfinance 年报：只有最近 4~5 个财年、"
                "每年一个点，披露日按财年末 + 90 天估算，没有单季 FCF。金额和股价按当日汇率换成美元。")
+elif d.get("source") == "yfinance+年报":
+    st.warning("这只不在美国上市，Sharadar 没有：最近 4~5 个财年来自 yfinance，更早的财年是从公司年报手抄的"
+               "（营收、经营利润、净利润、现金流、分红、股东权益），没有 ROIC、毛利率、Rule40。"
+               "每年一个点，披露日按财年末 + 90 天估算，金额和股价按当日汇率换成美元。")
 
 # 净利润/毛利润没有单独字段，用营收 * 对应利润率反推（Sharadar 的 netmargin / grossmargin
 # 本就是 netinc/revenue、gp/revenue）
