@@ -100,10 +100,30 @@ def load_net_liquidity(years: int, api_key: str) -> tuple:
     return df.dropna(), asof
 
 
+@st.cache_data(ttl=3600 * 4, show_spinner=False)
+def load_repo_stress(years: int, api_key: str) -> pd.DataFrame:
+    """日频 DataFrame[spread_bp/srf]：SOFR − 准备金利率（bp），美联储隔夜回购用量（十亿美元）。
+
+    准备金利率 2021-07-29 起从 IOER 改名 IORB，两段拼起来；SRF 没人用的日子 FRED 记 0。
+    """
+    start = datetime.now() - timedelta(days=int(365.25 * years) + 30)
+    sofr = _fetch_fred_series("SOFR", start, api_key)
+    iorb = _fetch_fred_series("IORB", start, api_key)
+    if start < datetime(2021, 7, 29):
+        iorb = pd.concat([_fetch_fred_series("IOER", start, api_key)[:"2021-07-28"], iorb])
+    srf = _fetch_fred_series("RPONTTLD", start, api_key)
+    if sofr.empty or iorb.empty or srf.empty:
+        raise RuntimeError("SOFR / IORB / RPONTTLD 有返回空")
+    iorb = iorb.reindex(iorb.index.union(sofr.index)).ffill().reindex(sofr.index)
+    df = pd.DataFrame({"spread_bp": (sofr - iorb) * 100, "srf": srf.reindex(sofr.index).fillna(0.0)})
+    return df.dropna()
+
+
 with st.sidebar:
     st.header("🛠️ 维护")
     if st.button("🔄 清除本页缓存"):
         load_net_liquidity.clear()
+        load_repo_stress.clear()
         fetch_close_series.clear()
         fetch_fomc_odds.clear()
         st.rerun()
@@ -292,6 +312,49 @@ fig2.update_yaxes(title_text="十亿美元", showgrid=False, secondary_y=True)
 fig2.update_xaxes(gridcolor="#222")
 st.plotly_chart(fig2, width="stretch")
 
+st.markdown("---")
+st.subheader("资金面松紧：SOFR − 准备金利率 / SRF 用量")
+try:
+    rs = load_repo_stress(years, api_key)
+except Exception as e:
+    st.warning(f"资金面数据没拉到：{str(e).replace(api_key, '***')[:200]}")
+    rs = pd.DataFrame()
+if not rs.empty:
+    rs = rs[rs.index >= rs.index.max() - pd.Timedelta(days=int(365.25 * years))]
+    last_rs = rs.iloc[-1]
+    recent = rs.iloc[-60:]
+    srf_30 = rs.loc[rs.index > rs.index.max() - pd.Timedelta(days=30), "srf"]
+    r1, r2, r3 = st.columns(3)
+    r1.metric("SOFR − 准备金利率", f"{last_rs['spread_bp']:+.0f}bp",
+              help=f"最新 {rs.index[-1].date()}。> 0 = 市场借隔夜钱比美联储给准备金的利率还贵")
+    r2.metric("近 60 个交易日利差 > 0", f"{(recent['spread_bp'] > 0).sum()} 天",
+              help="月末冒头是常态；不在月末也持续为正，才说明准备金真的偏紧")
+    r3.metric("SRF 近 30 天最大单日", f"{srf_30.max():,.1f}B",
+              help=f"RPONTTLD，最新一天 {last_rs['srf']:,.1f}B。拿国债找美联储借一晚，利率是政策区间上限")
+
+    fig4 = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.62, 0.38],
+                         vertical_spacing=0.06)
+    xr = rs.index.to_pydatetime()
+    fig4.add_trace(go.Scatter(x=xr, y=rs["spread_bp"], name="SOFR − 准备金利率（bp）",
+                              line=dict(color="#e67e22", width=1.4)), row=1, col=1)
+    fig4.add_hline(y=0, line=dict(color="#666", width=1, dash="dot"), row=1, col=1)
+    fig4.add_trace(go.Bar(x=xr, y=rs["srf"], name="SRF 用量（十亿美元）",
+                          marker_color="#e74c3c"), row=2, col=1)
+    fig4.update_layout(
+        height=520, plot_bgcolor="#111", paper_bgcolor="#111",
+        font=dict(color="#ddd", size=13),
+        legend=dict(orientation="h", y=1.08, x=0),
+        margin=dict(l=60, r=60, t=30, b=40), hovermode="x unified", bargap=0,
+    )
+    fig4.update_yaxes(title_text="bp", range=[-25, 40], gridcolor="#222", row=1, col=1)
+    fig4.update_yaxes(title_text="十亿美元", gridcolor="#222", row=2, col=1)
+    fig4.update_xaxes(gridcolor="#222")
+    st.plotly_chart(fig4, width="stretch")
+    st.caption("准备金不够时银行抢隔夜现金，利差转正，再贵到政策区间上限就有人去借 SRF。"
+               "这种情况持续下去，美联储为了守住利率区间只能买短债往体系里补钱（2019-09 回购危机后就是这样），"
+               "所以它是净流动性见底的先行信号。只看全市场缺不缺现金，看不到单家银行的风险："
+               "2023-03 硅谷银行倒闭时两条线都没动。纵轴截在 40bp，2019-09 那次冲到 315bp，悬停看数值。")
+
 
 def _render_inflation_rates(years: int) -> None:
     """通胀 / 利率图。数据在后端 /api/v1/macro/inflation_rates（FRED），窗口跟随页面「回看年数」。"""
@@ -466,6 +529,9 @@ with st.expander("这页怎么读 / 数据口径"):
 | 隔夜逆回购 | `RRPONTSYD` | 每日 | 十亿美元 |
 
 前两项是周报，日频曲线是往后填平的；两次周报之间只有 RRP 在动。
+
+**资金面那一节**：`SOFR`（隔夜回购利率，每日，%）减 `IORB`（准备金利率，2021-07-28 前叫 `IOER`）；
+SRF 用量是 `RPONTTLD`（美联储隔夜回购操作总额，每日，十亿美元，2021-07 前是临时回购操作）。
 
 **别把水平值相关当信号**：2020-21 放水期净流动性和 BTC 一起往上冲，水平值相关性能到 +0.7 以上，
 但那是两条趋势线的巧合。2022 缩表开始后，同样口径变成负相关（BTC 涨、净流动性跌）。
