@@ -1124,6 +1124,17 @@ def fetch_inflation_rates() -> dict:
         return {"success": False, "error": str(e)}
 
 
+@st.cache_data(ttl=3600 * 4, show_spinner=False)
+def fetch_gold_macro() -> dict:
+    """1968 起月度金价 vs DXY / CPI / 利率 / 实际利率 + 阶段涨跌。失败返回 {"success": False, ...}。"""
+    try:
+        r = requests.get(f"{API_BASE_URL}/api/v1/macro/gold", timeout=180)
+        r.raise_for_status()
+        return r.json()
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
 @st.cache_data(ttl=3600)
 def fetch_fomc_odds() -> dict:
     """逐次议息的市场概率：联邦基金期货换算的累计变动 + Kalshi 五档分布。失败返回 {"success": False, ...}。"""
