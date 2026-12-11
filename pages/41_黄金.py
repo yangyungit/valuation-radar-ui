@@ -86,13 +86,15 @@ for col, (label, value, delta, tip) in zip(st.columns(5), cards):
 
 # ── 8b 图一：金价 vs DXY ──
 st.subheader("金价 vs 美元指数（DXY）")
+flip_dxy = st.toggle("DXY 倒置", value=False)
+dxy_label = "DXY（倒置）" if flip_dxy else "DXY"
 fig1 = make_subplots(
     rows=2, cols=1, shared_xaxes=True, row_heights=[0.7, 0.3],
     specs=[[{"secondary_y": True}], [{}]], vertical_spacing=0.04,
 )
 fig1.add_trace(go.Scatter(x=m.index, y=m["gold"], name="金价（月均，对数轴）",
                           line=dict(color=GOLD_COLOR, width=2)), row=1, col=1, secondary_y=False)
-fig1.add_trace(go.Scatter(x=m.index, y=m["dxy"], name="DXY（倒置）",
+fig1.add_trace(go.Scatter(x=m.index, y=m["dxy"], name=dxy_label,
                           line=dict(color="seagreen", width=1.5)), row=1, col=1, secondary_y=True)
 
 crisis_x, crisis_y, crisis_text = [], [], []
@@ -115,13 +117,15 @@ fig1.add_hline(y=0, line_dash="dot", line_color="gray", row=2, col=1)
 add_bands(fig1, rows=[1, 2])
 
 fig1.update_yaxes(type="log", title_text="金价（美元/盎司）", row=1, col=1, secondary_y=False)
-fig1.update_yaxes(title_text="DXY（倒置）", autorange="reversed", row=1, col=1, secondary_y=True)
+fig1.update_yaxes(title_text=dxy_label, autorange="reversed" if flip_dxy else True,
+                  row=1, col=1, secondary_y=True)
 fig1.update_yaxes(title_text="36 月相关", row=2, col=1)
 fig1.update_xaxes(tickformat="%Y")
 fig1.update_layout(height=650, hovermode="x unified", legend=dict(orientation="h", y=-0.08),
                    margin=dict(t=30, b=10))
 st.plotly_chart(fig1, use_container_width=True)
-st.caption("绿线倒置，越往上美元越弱。黄色是牛市，灰色是熊市，红点是只伤经济的危机。")
+st.caption(("绿线倒置，越往上美元越弱。" if flip_dxy else "绿线是 DXY，越往上美元越强。")
+           + "黄色是牛市，灰色是熊市，红点是只伤经济的危机。")
 
 # ── 8c 图二：金价 vs 通胀利率 ──
 st.subheader("金价 vs 通胀与利率")
