@@ -158,23 +158,27 @@ st.caption("紫线往回看（基金利率 − 过去一年 CPI），橙线是�
 
 # ── 8d 图三：2003 起金价 vs 10Y TIPS ──
 st.subheader("2003 起 金价 vs 10Y TIPS")
+flip_tips = st.toggle("TIPS 倒置", value=False)
+tips_suffix = "（倒置）" if flip_tips else ""
 m3 = m.loc["2003-01-01":]
 fig3 = make_subplots(specs=[[{"secondary_y": True}]])
 fig3.add_trace(go.Scatter(x=m3.index, y=m3["gold"], name="金价（对数轴）",
                           line=dict(color=GOLD_COLOR, width=2)), secondary_y=False)
-fig3.add_trace(go.Scatter(x=m3.index, y=m3["tips10"], name="10Y TIPS（倒置）",
+fig3.add_trace(go.Scatter(x=m3.index, y=m3["tips10"], name=f"10Y TIPS{tips_suffix}",
                           line=dict(color="darkorange", width=1.5)), secondary_y=True)
 fig3.add_shape(type="line", x0=pd.Timestamp("2022-03-01"), x1=pd.Timestamp("2022-03-01"),
                y0=0, y1=1, yref="paper", line=dict(dash="dot", color="gray"))
 fig3.add_annotation(x=pd.Timestamp("2022-03-01"), y=1, yref="paper", text="俄罗斯储备被冻结",
                     showarrow=False, xanchor="right", yanchor="top")
 fig3.update_yaxes(type="log", title_text="金价（美元/盎司）", secondary_y=False)
-fig3.update_yaxes(title_text="10Y TIPS %（倒置）", autorange="reversed", secondary_y=True)
+fig3.update_yaxes(title_text=f"10Y TIPS %{tips_suffix}", autorange="reversed" if flip_tips else True,
+                  secondary_y=True)
 fig3.update_xaxes(tickformat="%Y")
 fig3.update_layout(height=420, hovermode="x unified", legend=dict(orientation="h", y=-0.12),
                    margin=dict(t=30, b=10))
 st.plotly_chart(fig3, use_container_width=True)
-st.caption("2022 前两线同步；之后实际利率升到 2% 以上，金价反而翻倍。")
+st.caption(("2022 前两线同步" if flip_tips else "2022 前两线反向")
+           + "；之后实际利率升到 2% 以上，金价反而翻倍。")
 
 # ── 8e 两张表 ──
 st.subheader("牛熊阶段")
