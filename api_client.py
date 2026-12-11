@@ -3518,6 +3518,12 @@ def fetch_valuation_aggregate(ticker: str | None = None, start: str = "1999-01")
 
 
 @st.cache_data(ttl=3600 * 12)
+def fetch_valuation_cape() -> dict:
+    """Shiller 市盈率（CAPE）1881 至今。"""
+    return _h13f_get("/api/v1/valuation/cape", {}, timeout=20)
+
+
+@st.cache_data(ttl=3600 * 12)
 def fetch_valuation_lookup(ticker: str) -> dict:
     """票 → 所属 sector / industry。"""
     return _h13f_get("/api/v1/valuation/lookup", {"ticker": ticker}, timeout=20)
@@ -3543,6 +3549,7 @@ def clear_valuation_caches():
     fetch_valuation_sector_history.clear()
     fetch_valuation_concentration.clear()
     fetch_valuation_aggregate.clear()
+    fetch_valuation_cape.clear()
     fetch_valuation_lookup.clear()
 
 

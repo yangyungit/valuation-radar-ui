@@ -6,6 +6,7 @@ from api_client import (
     clear_valuation_caches,
     fetch_benchmark_tickers,
     fetch_valuation_aggregate,
+    fetch_valuation_cape,
     fetch_valuation_concentration,
     fetch_valuation_history,
     fetch_valuation_lookup,
@@ -454,6 +455,40 @@ else:
     st.markdown("<div style='font-size:13px;color:#666'>颜色 = 这个大类在自己 1999 年以来历史里的位置"
                 "（红 = 最贵，蓝 = 最便宜），格子数字 = 当时整体市盈率（3 年平均利润）。"
                 "最右一列是最新月份。</div>", unsafe_allow_html=True)
+
+st.markdown("**Shiller 市盈率（CAPE）：拉长到 1881 年看**")
+st.caption("标普指数 ÷ 过去 10 年平均盈利，价格和盈利都先扣通胀。10 年平均把衰退年的盈利塌方抹平，"
+           "适合判断未来十年大概能赚多少，不适合判断什么时候跌：1997-99、2017 年后都是贵了好几年还在涨。")
+cp = fetch_valuation_cape()
+if not cp.get("success"):
+    st.warning(cp.get("error", "拿不到 CAPE"))
+else:
+    cs = pd.Series(cp["cape"], index=pd.to_datetime(pd.Series(cp["index"]))).astype(float)
+    cut = pd.Timestamp(cp["splice_from"]) if cp["splice_from"] else cs.index[-1] + pd.Timedelta(days=1)
+    old, new = cs[cs.index < cut], cs[cs.index >= cut]
+    fig_cp = go.Figure()
+    fig_cp.add_trace(go.Scatter(x=old.index, y=old, mode="lines", name="Shiller 原始数据",
+                                line=dict(color="#8e44ad", width=1.4),
+                                hovertemplate="%{x|%Y-%m} CAPE %{y:.1f}<extra></extra>"))
+    if len(new):
+        new = pd.concat([old.tail(1), new])
+        fig_cp.add_trace(go.Scatter(x=new.index, y=new, mode="lines", name="本地续接（Sharadar 成分股盈利）",
+                                    line=dict(color="#8e44ad", width=1.8, dash="dot"),
+                                    hovertemplate="%{x|%Y-%m} CAPE %{y:.1f}<extra></extra>"))
+    fig_cp.add_hline(y=cp["median"], line_dash="dash", line_color="grey",
+                     annotation_text=f"历史中位 {cp['median']:.1f}", annotation_position="bottom left")
+    for p in cp["peaks"]:
+        fig_cp.add_annotation(x=pd.Timestamp(p["ym"]), y=p["cape"], text=f"{p['ym'][:4]} {p['cape']:.0f}",
+                              showarrow=True, ay=-25)
+    fig_cp.add_annotation(x=cs.index[-1], y=cp["now"], showarrow=True, ax=-110, ay=70,
+                          text=f"现在 {cp['now']:.1f}<br>比 {cp['pct']}% 的月份都贵")
+    fig_cp.update_layout(height=400, yaxis_title="CAPE", hovermode="x unified",
+                         margin=dict(l=10, r=10, t=40, b=10), legend=dict(orientation="h", y=1.08, x=0))
+    st.plotly_chart(fig_cp, use_container_width=True)
+    st.markdown(f"<div style='font-size:13px;color:#666'>Shiller 的文件 2024-09 停更，盈利只到 2024-06。{cp['splice_from']} 起的盈利"
+                "用本地标普 500 成分股的近 12 个月净利润续上（2010-2024 重叠期比 Shiller 系统性高 2.6%，已扣掉），"
+                f"最后一个季度之后盈利持平。截至 {cp['as_of']}，当月价格是月内均价。</div>",
+                unsafe_allow_html=True)
 
 st.subheader("大环境：各大类行业中位数")
 
