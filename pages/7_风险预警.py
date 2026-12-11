@@ -8,6 +8,7 @@
 - GBDT 急跌/慢跌概率：后端 horsemen_daily_*，SPY 日线上标出触发日，SPX / NDX 双 tab，NDX 版用 QQQ，仅参考。
 - 其余（BTC 月 MA10，HYG÷LQD、ARKK÷SPY、SMH÷SPY 月 MA24）：月频 MA 交叉，纯前端 yfinance。
 - 涨跌线 vs SPY、高收益债利差 + DFF：日频，后端 ad_line / hy_spread 接口。
+- 美股融资余额同比 vs SPY：月频，后端 margin_debt 接口（FINRA），固定从 1997 年画起。
 """
 import pandas as pd
 import plotly.graph_objects as go
@@ -221,10 +222,11 @@ red_df = pd.DataFrame({name: reds[name] for name in reds if _avail[name]}).sort_
 
 with st.sidebar:
     if st.button("🔄 强制刷新（清月线 + 后端缓存）"):
-        from api_client import compute_macro_regime_api as _cmr
+        from api_client import compute_macro_regime_api as _cmr, fetch_margin_debt as _fmd
 
         _monthly_close.clear()
         _cmr.clear()
+        _fmd.clear()
         st.rerun()
 
 _win = st.radio("时间跨度", ["5Y", "10Y", "全部"], index=1, horizontal=True, key="risk_win")
@@ -879,6 +881,41 @@ if _hy.get("success"):
     )
 else:
     st.warning(f"高收益债利差加载失败：{_hy.get('error')}")
+
+# ── 第 8 条：美股融资余额（FINRA，月频）
+from api_client import fetch_close_series, fetch_margin_debt
+
+st.markdown("#### 🏦 美股融资余额（FINRA，月频）")
+_md = fetch_margin_debt()
+if _md.get("success"):
+    _ml = _md["latest"]
+    _c1, _c2, _c3 = st.columns(3)
+    _c1.metric("美股融资余额", f"{_ml['debit_bn']:,.0f}B", help=f"FINRA，截至 {_ml['month']}，次月中下旬公布")
+    _c2.metric("同比", f"{_ml['yoy']:+.1f}%")
+    _c3.metric("距历史高点", f"{_ml['from_peak']:+.1f}%", help=f"高点 {_ml['peak_month']}")
+
+    _fig_md = make_subplots(specs=[[{"secondary_y": True}]])
+    _fig_md.add_trace(go.Scatter(x=_md["dates"], y=_md["yoy"], name="融资余额同比 %",
+                                 line=dict(color="#c0392b", width=2)), secondary_y=False)
+    _spy_m = fetch_close_series("SPY", 30).resample("ME").last()
+    _spy_m.index = _spy_m.index.to_period("M").to_timestamp()
+    _spy_m = _spy_m[_spy_m.index >= _md["dates"][0]]
+    _fig_md.add_trace(go.Scatter(x=_spy_m.index, y=_spy_m.values, name="SPY（对数）",
+                                 line=dict(color="#3498db", width=1.2)), secondary_y=True)
+    _fig_md.add_hline(y=0, line=dict(color="#666", dash="dot"))
+    _fig_md.update_layout(height=360, **_dark_layout)
+    _fig_md.update_yaxes(ticksuffix="%", gridcolor="rgba(255,255,255,0.06)", secondary_y=False)
+    _fig_md.update_yaxes(type="log", showgrid=False, secondary_y=True)
+    st.plotly_chart(_fig_md, use_container_width=True, key="risk_margin_debt_chart")
+    st.caption(
+        "券商客户借钱买股票的总额，月频，次月中下旬公布。它和股价基本同步——股价跌，被追保证金的人被迫还钱，"
+        "融资余额跟着降，所以它确认下跌，不提前预告。1997 年以来同比转负 10 次，之后一年 SPY 大跌的是 2001 和 2008 两次，"
+        "6 次反而涨了 4% 到 34%。按「同比 < 0 就空仓」算，年化少赚约 0.8 个百分点，但最大回撤从 −51% 降到 −19%："
+        "它的用处是躲开持续一两年的大熊市，不是躲每一次回调。这张图不跟上面的「时间跨度」，固定从 1997 年画起。"
+    )
+else:
+    fetch_margin_debt.clear()
+    st.warning(f"融资余额加载失败：{_md.get('error')}")
 
 # ── 三个比值指标详情图（月线 + MA24），方便肉眼判断走势/破位是否靠谱
 st.markdown("#### 📈 三个比值指标详情（月线 + MA24）")
