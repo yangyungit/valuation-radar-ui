@@ -7,6 +7,7 @@
 """
 
 import os
+import time
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -51,8 +52,15 @@ def _fetch_fred_series(series_id: str, start_date, api_key: str) -> pd.Series:
         "file_type": "json",
         "observation_start": start_date.strftime("%Y-%m-%d"),
     }
-    r = _requests.get(url, params=params, timeout=30)
-    r.raise_for_status()
+    for attempt in range(3):
+        try:
+            r = _requests.get(url, params=params, timeout=30)
+            r.raise_for_status()
+            break
+        except _requests.RequestException:
+            if attempt == 2:
+                raise
+            time.sleep(2 * (attempt + 1))
     dates, values = [], []
     for obs in r.json().get("observations", []):
         # FRED 缺失值是 "."，两个字段都解析成功才 append，否则索引和值会错位。
