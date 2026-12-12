@@ -1,6 +1,7 @@
 """黄金：金价 1968 年起 vs 美元指数 / 通胀 / 利率。
 
 所有数字由后端 /api/v1/macro/gold 算好（阶段涨跌幅、36 月相关、实际利率），页面只画图和格式化。
+央行购金来自 /api/v1/macro/cb_gold（IMF 各国官方黄金储备，1950 起）。
 """
 
 import pandas as pd
@@ -8,7 +9,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
-from api_client import fetch_gold_macro
+from api_client import fetch_cb_gold, fetch_gold_macro
 
 st.set_page_config(page_title="黄金", layout="wide", page_icon="🥇")
 
@@ -185,6 +186,76 @@ fig3.update_layout(height=420, hovermode="x unified", legend=dict(orientation="h
 st.plotly_chart(fig3, use_container_width=True)
 st.caption(("2022 前两线同步" if flip_tips else "2022 前两线反向")
            + "；之后实际利率升到 2% 以上，金价反而翻倍。")
+
+# ── 8d2 央行购金 ──
+st.subheader("央行购金")
+cb = fetch_cb_gold()
+if not cb.get("success"):
+    st.warning(f"央行购金数据拉取失败：{cb.get('error')}")
+else:
+    cl = cb["latest"]
+    cb_cards = [
+        ("全球官方持有", f"{cl['world']:,.0f} 吨", f"IMF 统计，截至 {cl['month']}，不含 BIS"),
+        (f"{cl['ytd_year']} 年至今净买", f"{cl['ytd']:+,.0f} 吨", f"上一年全年 {cl['prev_year']:+,.0f} 吨"),
+        ("近 12 个月净买", f"{cl['net_12m']:+,.0f} 吨", "最近几个月部分国家未报，会被低估"),
+    ]
+    for col, (label, value, tip) in zip(st.columns(3), cb_cards):
+        col.metric(label, value, help=tip)
+
+    ca = cb["annual"]
+    a_x = [pd.Timestamp(f"{y}-07-01") for y in ca["years"]]
+    fig_a = make_subplots(specs=[[{"secondary_y": True}]])
+    fig_a.add_trace(go.Bar(x=a_x, y=ca["net"], name="央行年度净买卖（吨）",
+                           marker_color=["#2e8b57" if v >= 0 else "#c0392b" for v in ca["net"]],
+                           customdata=ca["years"], hovertemplate="%{customdata}：%{y:+,.0f} 吨<extra></extra>"),
+                    secondary_y=False)
+    fig_a.add_trace(go.Scatter(x=m.index, y=m["gold"], name="金价（右轴，对数）",
+                               line=dict(color=GOLD_COLOR, width=1.5)), secondary_y=True)
+    fig_a.update_yaxes(title_text="吨", secondary_y=False)
+    fig_a.update_yaxes(type="log", title_text="美元/盎司", showgrid=False, secondary_y=True)
+    fig_a.update_xaxes(tickformat="%Y")
+    fig_a.update_layout(height=420, hovermode="x unified", legend=dict(orientation="h", y=-0.12),
+                        margin=dict(t=30, b=10))
+    st.plotly_chart(fig_a, use_container_width=True)
+    st.caption(f"1951 起每年官方黄金持有量变化，绿色净买、红色净卖；{ca['years'][-1]} 年只到 {cl['month']}。"
+               "1967-68 伦敦黄金总库为守 35 美元大量抛金，之后到 2008 年大体以卖为主（1999 起有欧洲央行售金协议），"
+               "2009 年起转为净买。")
+
+    cm = pd.DataFrame(cb["monthly"], index=pd.to_datetime(cb["monthly"]["months"])).loc["2000-01-01":]
+    fig_m = go.Figure()
+    fig_m.add_trace(go.Bar(x=cm.index, y=cm["net"], name="月度净买卖（吨）",
+                           marker_color=["#bbbbbb" if p else ("#2e8b57" if v >= 0 else "#c0392b")
+                                         for v, p in zip(cm["net"], cm["partial"])]))
+    fig_m.add_trace(go.Scatter(x=cm.index, y=cm["net_12m"], name="滚动 12 个月合计（吨）", yaxis="y2",
+                               line=dict(color="royalblue", width=1.5)))
+    for t, text in [("2009-04-01", "中国一次性补报 454 吨"), ("2015-06-01", "中国一次性补报 604 吨")]:
+        fig_m.add_annotation(x=pd.Timestamp(t), y=cm["net"].get(pd.Timestamp(t)), text=text,
+                             showarrow=True, arrowhead=0, ax=60, ay=-10, font=dict(size=10))
+    lo, hi = min(cm["net"].min(), 0) * 1.15, cm["net"].max() * 1.15
+    k = max(cm["net_12m"].max() / hi, cm["net_12m"].min() / lo if lo < 0 else 0) * 1.05
+    fig_m.update_layout(height=380, hovermode="x unified", legend=dict(orientation="h", y=-0.15),
+                        margin=dict(t=30, b=10), xaxis=dict(tickformat="%Y"),
+                        yaxis=dict(title="月度（吨）", range=[lo, hi]),
+                        yaxis2=dict(title="12 个月合计（吨）", overlaying="y", side="right", showgrid=False,
+                                    range=[lo * k, hi * k]))
+    st.plotly_chart(fig_m, use_container_width=True)
+    st.caption("2000 起逐月，更早看上面的年度图。灰色柱是报数国家明显少于平时的月份，后续补报会改。")
+
+    mv = cb["movers"]
+    rows_mv = mv["buyers"] + [x for x in mv["sellers"] if x["chg"] < 0]
+    rows_mv = sorted(rows_mv, key=lambda x: x["chg"])
+    fig_mv = go.Figure(go.Bar(
+        x=[x["chg"] for x in rows_mv], y=[x["name"] for x in rows_mv], orientation="h",
+        marker_color=["#2e8b57" if x["chg"] >= 0 else "#c0392b" for x in rows_mv],
+        customdata=[[x["holding"], x["last"]] for x in rows_mv],
+        hovertemplate="%{y}：%{x:+,.0f} 吨<br>现持有 %{customdata[0]:,.0f} 吨（%{customdata[1]}）<extra></extra>",
+    ))
+    fig_mv.update_layout(height=520, margin=dict(t=30, b=10), xaxis_title="吨",
+                         title=dict(text=f"{mv['since']} 末以来各国增减持（俄罗斯储备被冻结后）", font=dict(size=14)))
+    st.plotly_chart(fig_mv, use_container_width=True)
+    st.caption("只算各国向 IMF 公开报告的数字。世界黄金协会估算的央行需求还含大量未公开买盘"
+               "（2026 Q3 估算 321 吨，公开报告的只有 120 吨），所以这里看得了方向和历史，看不了总量。"
+               "俄罗斯 2025-11 后不再向 IMF 报数，之后的售金不在图里。")
 
 # ── 8e 两张表 ──
 st.subheader("牛熊阶段")

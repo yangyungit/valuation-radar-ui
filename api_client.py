@@ -1239,6 +1239,17 @@ def fetch_gold_macro() -> dict:
         return {"success": False, "error": str(e)}
 
 
+@cache_ok(ttl=3600 * 4, show_spinner=False)
+def fetch_cb_gold() -> dict:
+    """IMF 各国官方黄金储备 1950 起：年度 / 月度央行净买卖 + 2022-03 以来各国增减。失败返回 {"success": False, ...}。"""
+    try:
+        r = requests.get(f"{API_BASE_URL}/api/v1/macro/cb_gold", timeout=180)
+        r.raise_for_status()
+        return r.json()
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
 @cache_ok(ttl=3600)
 def fetch_fomc_odds() -> dict:
     """逐次议息的市场概率：联邦基金期货换算的累计变动 + Kalshi 五档分布。失败返回 {"success": False, ...}。"""
