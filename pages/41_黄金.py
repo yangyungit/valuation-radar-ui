@@ -199,13 +199,27 @@ else:
         (f"{cl['ytd_year']} 年至今净买", f"{cl['ytd']:+,.0f} 吨", f"上一年全年 {cl['prev_year']:+,.0f} 吨"),
         ("近 12 个月净买", f"{cl['net_12m']:+,.0f} 吨", "最近几个月部分国家未报，会被低估"),
     ]
-    for col, (label, value, tip) in zip(st.columns(3), cb_cards):
+    wg = cb.get("wgc")
+    if wg:
+        wq = wg["last_quarter"]
+        cb_cards.append((f"含未公开估算 {wq[:4]} 年至今", f"{wg['annual']['net'][-1]:+,.0f} 吨",
+                         f"世界黄金协会估算，截至 {wq}，含没向 IMF 报的买盘；上一年全年 {wg['annual']['net'][-2]:+,.0f} 吨"))
+    for col, (label, value, tip) in zip(st.columns(len(cb_cards)), cb_cards):
         col.metric(label, value, help=tip)
 
     ca = cb["annual"]
     a_x = [pd.Timestamp(f"{y}-07-01") for y in ca["years"]]
     fig_a = make_subplots(specs=[[{"secondary_y": True}]])
-    fig_a.add_trace(go.Bar(x=a_x, y=ca["net"], name="央行年度净买卖（吨）",
+    day_ms = 86400000
+    if wg:
+        wa = wg["annual"]
+        fig_a.add_trace(go.Bar(x=[pd.Timestamp(f"{y}-07-01") for y in wa["years"]], y=wa["net"],
+                               name="含未公开估算（世界黄金协会）", width=340 * day_ms,
+                               marker=dict(color="rgba(230,145,56,0.45)", line=dict(color="#e69138", width=1)),
+                               customdata=wa["years"],
+                               hovertemplate="%{customdata} 含未公开：%{y:+,.0f} 吨<extra></extra>"),
+                        secondary_y=False)
+    fig_a.add_trace(go.Bar(x=a_x, y=ca["net"], name="央行年度净买卖（吨，公开报告）", width=220 * day_ms,
                            marker_color=["#2e8b57" if v >= 0 else "#c0392b" for v in ca["net"]],
                            customdata=ca["years"], hovertemplate="%{customdata}：%{y:+,.0f} 吨<extra></extra>"),
                     secondary_y=False)
@@ -214,12 +228,13 @@ else:
     fig_a.update_yaxes(title_text="吨", secondary_y=False)
     fig_a.update_yaxes(type="log", title_text="美元/盎司", showgrid=False, secondary_y=True)
     fig_a.update_xaxes(tickformat="%Y")
-    fig_a.update_layout(height=420, hovermode="x unified", legend=dict(orientation="h", y=-0.12),
+    fig_a.update_layout(height=420, hovermode="x unified", legend=dict(orientation="h", y=-0.12), barmode="overlay",
                         margin=dict(t=30, b=10))
     st.plotly_chart(fig_a, use_container_width=True)
     st.caption(f"1951 起每年官方黄金持有量变化，绿色净买、红色净卖；{ca['years'][-1]} 年只到 {cl['month']}。"
                "1967-68 伦敦黄金总库为守 35 美元大量抛金，之后到 2008 年大体以卖为主（1999 起有欧洲央行售金协议），"
-               "2009 年起转为净买。")
+               "2009 年起转为净买。橙色宽柱是世界黄金协会估算的央行总买入（2010 起），比绿柱高出的部分是没向 IMF 报的买盘，"
+               "2022 年起每年多出 500-800 吨；2015 年橙柱反而低，是因为中国当年一次补报 604 吨，协会按估计的实际买入时间算，不按补报时间算。")
 
     cm = pd.DataFrame(cb["monthly"], index=pd.to_datetime(cb["monthly"]["months"])).loc["2000-01-01":]
     fig_m = go.Figure()
@@ -228,18 +243,26 @@ else:
                                          for v, p in zip(cm["net"], cm["partial"])]))
     fig_m.add_trace(go.Scatter(x=cm.index, y=cm["net_12m"], name="滚动 12 个月合计（吨）", yaxis="y2",
                                line=dict(color="royalblue", width=1.5)))
+    y2_vals = list(cm["net_12m"].dropna())
+    if wg:
+        wqd = wg["quarterly"]
+        fig_m.add_trace(go.Scatter(x=pd.to_datetime(wqd["dates"]), y=wqd["net_4q"], name="含未公开估算，滚动 4 季合计（吨）",
+                                   yaxis="y2", customdata=wqd["quarters"], line=dict(color="#e69138", width=2),
+                                   hovertemplate="%{customdata}：%{y:+,.0f} 吨<extra></extra>"))
+        y2_vals += [v for v in wqd["net_4q"] if v is not None]
     for t, text in [("2009-04-01", "中国一次性补报 454 吨"), ("2015-06-01", "中国一次性补报 604 吨")]:
         fig_m.add_annotation(x=pd.Timestamp(t), y=cm["net"].get(pd.Timestamp(t)), text=text,
                              showarrow=True, arrowhead=0, ax=60, ay=-10, font=dict(size=10))
     lo, hi = min(cm["net"].min(), 0) * 1.15, cm["net"].max() * 1.15
-    k = max(cm["net_12m"].max() / hi, cm["net_12m"].min() / lo if lo < 0 else 0) * 1.05
+    k = max(max(y2_vals) / hi, min(y2_vals) / lo if lo < 0 else 0) * 1.05
     fig_m.update_layout(height=380, hovermode="x unified", legend=dict(orientation="h", y=-0.15),
                         margin=dict(t=30, b=10), xaxis=dict(tickformat="%Y"),
                         yaxis=dict(title="月度（吨）", range=[lo, hi]),
                         yaxis2=dict(title="12 个月合计（吨）", overlaying="y", side="right", showgrid=False,
                                     range=[lo * k, hi * k]))
     st.plotly_chart(fig_m, use_container_width=True)
-    st.caption("2000 起逐月，更早看上面的年度图。灰色柱是报数国家明显少于平时的月份，后续补报会改。")
+    st.caption("2000 起逐月，更早看上面的年度图。灰色柱是报数国家明显少于平时的月份，后续补报会改。"
+               "橙线是世界黄金协会含未公开买盘的估算（季度，2010 起），和蓝线的差就是没报的部分。")
 
     mv = cb["movers"]
     rows_mv = mv["buyers"] + [x for x in mv["sellers"] if x["chg"] < 0]
