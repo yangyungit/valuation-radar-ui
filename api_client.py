@@ -3650,6 +3650,12 @@ def fetch_valuation_cape() -> dict:
 
 
 @cache_ok(ttl=3600 * 12)
+def fetch_valuation_buffett() -> dict:
+    """巴菲特指标（市值 ÷ GDP）+ 企业利润 ÷ GDP，1950 至今。"""
+    return _h13f_get("/api/v1/valuation/buffett", {}, timeout=60)
+
+
+@cache_ok(ttl=3600 * 12)
 def fetch_valuation_lookup(ticker: str) -> dict:
     """票 → 所属 sector / industry。"""
     return _h13f_get("/api/v1/valuation/lookup", {"ticker": ticker}, timeout=20)
@@ -3676,6 +3682,7 @@ def clear_valuation_caches():
     fetch_valuation_concentration.clear()
     fetch_valuation_aggregate.clear()
     fetch_valuation_cape.clear()
+    fetch_valuation_buffett.clear()
     fetch_valuation_lookup.clear()
 
 

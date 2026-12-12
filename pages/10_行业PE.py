@@ -1,11 +1,13 @@
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from plotly.subplots import make_subplots
 
 from api_client import (
     clear_valuation_caches,
     fetch_benchmark_tickers,
     fetch_valuation_aggregate,
+    fetch_valuation_buffett,
     fetch_valuation_cape,
     fetch_valuation_concentration,
     fetch_valuation_history,
@@ -488,6 +490,45 @@ else:
     st.markdown(f"<div style='font-size:13px;color:#666'>Shiller 的文件 2024-09 停更，盈利只到 2024-06。{cp['splice_from']} 起的盈利"
                 "用本地标普 500 成分股的近 12 个月净利润续上（2010-2024 重叠期比 Shiller 系统性高 2.6%，已扣掉），"
                 f"最后一个季度之后盈利持平。截至 {cp['as_of']}，当月价格是月内均价。</div>",
+                unsafe_allow_html=True)
+
+st.markdown("**巴菲特指标：市值 ÷ GDP，和它为什么比 CAPE 夸张**")
+st.caption("上图是美股市值 ÷ GDP，下图是企业税后利润 ÷ GDP，FRED 季度数据，1950 年起。"
+           "GDP 只算美国境内，美股龙头的利润大量来自海外，加上利润占比本身翻了一倍，"
+           "巴菲特指标会把这两样都算成「贵」。CAPE 用的是这些公司自己的利润，口径对得上。")
+bf = fetch_valuation_buffett()
+if not bf.get("success"):
+    st.warning(bf.get("error", "拿不到巴菲特指标"))
+else:
+    bidx = pd.to_datetime(pd.Series(bf["index"]))
+    fig_b = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08, row_heights=[0.6, 0.4])
+    for row, key, name, color, unit in (
+        (1, "buffett", "市值 ÷ GDP", "#2c7fb8", "%"),
+        (2, "profit", "企业税后利润 ÷ GDP", "#41ab5d", "%"),
+    ):
+        s = pd.Series(bf[key], index=bidx).astype(float).dropna()
+        now = bf[f"{key}_now"]
+        fig_b.add_trace(go.Scatter(x=s.index, y=s, mode="lines", name=name, line=dict(color=color, width=1.8),
+                                   hovertemplate="%{x|%Y-%m} " + name + " %{y:.1f}" + unit + "<extra></extra>"),
+                        row=row, col=1)
+        fig_b.add_hline(y=now["median"], line_dash="dash", line_color="grey", row=row, col=1,
+                        annotation_text=f"1950 年来中位 {now['median']:.1f}{unit}",
+                        annotation_position="bottom left")
+        for ym, v in now["peaks"].items():
+            fig_b.add_annotation(x=pd.Timestamp(ym), y=v, text=f"{ym[:4]} {v:.0f}{unit}",
+                                 showarrow=True, ay=-25, row=row, col=1)
+        fig_b.add_annotation(x=s.index[-1], y=now["value"], showarrow=True, ax=-150, ay=0, row=row, col=1,
+                             text=f"现在 {now['value']:.1f}{unit}<br>比 {now['pct']}% 的季度都高")
+    for x0, x1, _ in CRISES[:2]:
+        fig_b.add_vrect(x0=x0, x1=x1, fillcolor="grey", opacity=0.15, line_width=0)
+    fig_b.update_layout(height=560, hovermode="x unified", showlegend=False,
+                        margin=dict(l=10, r=10, t=20, b=10))
+    fig_b.update_yaxes(title_text="市值 ÷ GDP（%）", row=1, col=1)
+    fig_b.update_yaxes(title_text="利润 ÷ GDP（%）", row=2, col=1)
+    st.plotly_chart(fig_b, use_container_width=True)
+    st.markdown(f"<div style='font-size:13px;color:#666'>市值用美联储资金流量表的非金融企业股票市值，"
+                f"和网上常见的 Wilshire 口径绝对值不同，走势一致。截至 {bf['buffett_now']['q']}。"
+                "两张图一起看：只信 CAPE 等于默认现在的高利润率能维持，下图回落多少，巴菲特指标就提醒你股价要多让出多少。</div>",
                 unsafe_allow_html=True)
 
 st.subheader("大环境：各大类行业中位数")
