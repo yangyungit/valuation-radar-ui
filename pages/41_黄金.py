@@ -129,10 +129,15 @@ st.caption(("绿线倒置，越往上美元越弱。" if flip_dxy else "绿线�
 
 # ── 8c 图二：金价 vs 通胀利率 ──
 st.subheader("金价 vs 通胀与利率")
+show_spx = st.toggle("叠加标普 500（SPY）", value=True) and "spx" in m
 fig2 = make_subplots(rows=4, cols=1, shared_xaxes=True, row_heights=[0.4, 0.2, 0.2, 0.2],
-                     vertical_spacing=0.03)
+                     specs=[[{"secondary_y": True}], [{}], [{}], [{}]], vertical_spacing=0.03)
 fig2.add_trace(go.Scatter(x=m.index, y=m["gold"], name="金价（对数轴）",
                           line=dict(color=GOLD_COLOR, width=2)), row=1, col=1)
+if show_spx:
+    fig2.add_trace(go.Scatter(x=m.index, y=m["spx"], name="标普 500（右轴，对数）",
+                              line=dict(color="lightgray", width=1.5)), row=1, col=1, secondary_y=True)
+    fig2.update_yaxes(type="log", title_text="标普 500", showgrid=False, row=1, col=1, secondary_y=True)
 fig2.add_trace(go.Scatter(x=m.index, y=m["cpi_yoy"], name="CPI 同比（%）",
                           line=dict(color="crimson", width=1.5)), row=2, col=1)
 fig2.add_trace(go.Scatter(x=m.index, y=m["fed_funds"], name="联邦基金利率（%）",
@@ -146,7 +151,7 @@ fig2.add_trace(go.Scatter(x=m.index, y=m["tips10"], name="10Y TIPS 收益率",
 fig2.add_hline(y=0, line_dash="dot", line_color="gray", row=4, col=1)
 bull_only(fig2, rows=[1, 2, 3, 4])
 
-fig2.update_yaxes(type="log", title_text="美元/盎司", row=1, col=1)
+fig2.update_yaxes(type="log", title_text="美元/盎司", row=1, col=1, secondary_y=False)
 fig2.update_yaxes(title_text="CPI 同比 %", row=2, col=1)
 fig2.update_yaxes(title_text="利率 %", row=3, col=1)
 fig2.update_yaxes(title_text="实际利率 %", row=4, col=1)
@@ -154,7 +159,8 @@ fig2.update_xaxes(tickformat="%Y")
 fig2.update_layout(height=800, hovermode="x unified", legend=dict(orientation="h", y=-0.06),
                    margin=dict(t=30, b=10))
 st.plotly_chart(fig2, use_container_width=True)
-st.caption("紫线往回看（基金利率 − 过去一年 CPI），橙线是市场往前看的实际利率。")
+st.caption("紫线往回看（基金利率 − 过去一年 CPI），橙线是市场往前看的实际利率。"
+           + ("灰线是标普 500 指数月均（SPY 1993 才上市，跟踪的是同一个指数；不含分红）。" if show_spx else ""))
 
 # ── 8d 图三：2003 起金价 vs 10Y TIPS ──
 st.subheader("2003 起 金价 vs 10Y TIPS")
@@ -189,6 +195,7 @@ for ep in episodes:
         "区间": f"{ep['start']} → {ep['end']}",
         "金价": pct(ep["gold_chg"]),
         "DXY": pct(ep["dxy_chg"]),
+        "标普 500": pct(ep.get("spx_chg")),
         "背景": ep["background"],
     })
 st.dataframe(pd.DataFrame(ep_rows), hide_index=True, use_container_width=True)
@@ -201,5 +208,6 @@ for c in crises:
         "区间": f"{c['start']} → {c['end']}",
         "金价": pct(c["gold_chg"]),
         "DXY": pct(c["dxy_chg"]),
+        "标普 500": pct(c.get("spx_chg")),
     })
 st.dataframe(pd.DataFrame(cr_rows), hide_index=True, use_container_width=True)
