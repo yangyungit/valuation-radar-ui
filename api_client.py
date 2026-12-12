@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import functools
 import requests
 import streamlit as st
 import pandas as pd
 import yfinance as yf
 from datetime import datetime, timedelta
+from pathlib import Path
 import json
 import io
 from _yf_session import new_yf_session  # curl_cffi 浏览器指纹，绕 Yahoo 401 Invalid Crumb
@@ -31,7 +33,51 @@ else:
 IS_LOCAL_API = "localhost" in API_BASE_URL or "127.0.0.1" in API_BASE_URL
 IS_PROD_REMOTE = not IS_LOCAL_API
 
-@st.cache_data(ttl=3600)
+
+class _EmptyResult(Exception):
+    def __init__(self, value):
+        self.value = value
+
+
+def _is_empty(v) -> bool:
+    if v is None:
+        return True
+    if isinstance(v, (pd.DataFrame, pd.Series)):
+        return v.empty
+    if isinstance(v, (dict, list, tuple, set, str)):
+        return len(v) == 0
+    return False
+
+
+def cache_ok(**kwargs):
+    """参数同 st.cache_data，但空结果不进缓存。
+
+    本文件的取数函数失败时普遍 except 后返回空表；直接用 st.cache_data 会把这个空表
+    缓存一整个 TTL，后端重启或断一次网，页面就空几个小时。
+    """
+    def deco(fn):
+        @functools.wraps(fn)
+        def _raise_if_empty(*a, **k):
+            v = fn(*a, **k)
+            if _is_empty(v):
+                raise _EmptyResult(v)
+            return v
+
+        cached = st.cache_data(**kwargs)(_raise_if_empty)
+
+        @functools.wraps(fn)
+        def wrapper(*a, **k):
+            try:
+                return cached(*a, **k)
+            except _EmptyResult as e:
+                return e.value
+
+        wrapper.clear = cached.clear
+        return wrapper
+    return deco
+
+
+@cache_ok(ttl=3600)
 def fetch_core_data():
     """通过 REST API 获取核心资产字典与研报"""
     try:
@@ -55,7 +101,7 @@ def fetch_core_data():
         st.error(f"🚨 发生未知错误: {e}")
         st.stop()
 
-@st.cache_data(ttl=3600*4)
+@cache_ok(ttl=3600*4)
 def fetch_active_universe() -> dict:
     """ABCD 评分用 active universe(SP500 + NDX100 + ETF 锚池)。
     返回 {ticker: {"name": str, "source": str}};失败返回空 dict 让上层兜底走 MY_POOL。
@@ -77,7 +123,7 @@ def fetch_active_universe() -> dict:
 # ==========================================
 # 架构规范：yfinance 等公开行情数据不属于商业机密，
 # 为了减轻 API 服务器压力，公开数据的拉取可以直接在前端执行。
-@st.cache_data(ttl=3600*4)
+@cache_ok(ttl=3600*4)
 def get_global_data(tickers, years=4):
     if not tickers: return pd.DataFrame()
     end_date = datetime.now()
@@ -105,11 +151,10 @@ def get_global_data(tickers, years=4):
     except Exception as e:
         return pd.DataFrame()
 
-@st.cache_data(ttl=3600 * 4, show_spinner=False)
-def _fetch_close_series_cached(ticker: str, years: int) -> pd.Series:
-    # 拿不到就抛异常：st.cache_data 不缓存异常，否则一次断线返回的空表会被缓存 4 小时
-    end = datetime.now()
-    start = end - timedelta(days=int(365.25 * years))
+PRICE_CACHE_DIR = Path(__file__).parent / "data" / "price_cache"
+
+
+def _yf_close(ticker: str, start, end) -> pd.Series:
     raw = yf.download(ticker, start=start, end=end, progress=False,
                       auto_adjust=True, session=new_yf_session())
     if raw is None or raw.empty or "Close" not in raw:
@@ -120,18 +165,69 @@ def _fetch_close_series_cached(ticker: str, years: int) -> pd.Series:
     idx = pd.to_datetime(s.index)
     if getattr(idx, "tz", None) is not None:
         idx = idx.tz_localize(None)
-    return pd.Series(s.values.astype(float), index=idx).dropna()
+    s = pd.Series(s.values.astype(float), index=idx).dropna()
+    if s.empty:
+        raise ValueError(f"yfinance 没返回 {ticker}")
+    return s
+
+
+def _load_local_close(ticker: str) -> tuple[pd.Series | None, pd.Timestamp | None]:
+    """本地存的收盘价 + 它覆盖到多早（只有 covered_from 之后的请求才能只补尾）。"""
+    path = PRICE_CACHE_DIR / f"{ticker}.parquet"
+    if not path.exists():
+        return None, None
+    try:
+        df = pd.read_parquet(path)
+        return df["close"], pd.Timestamp(df.attrs["covered_from"])
+    except Exception:
+        return None, None
+
+
+def _save_local_close(ticker: str, s: pd.Series, covered_from) -> None:
+    PRICE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    df = s.rename("close").to_frame()
+    df.attrs["covered_from"] = pd.Timestamp(covered_from).strftime("%Y-%m-%d")
+    tmp = PRICE_CACHE_DIR / f".{ticker}.parquet.tmp"
+    df.to_parquet(tmp)
+    tmp.replace(PRICE_CACHE_DIR / f"{ticker}.parquet")
+
+
+@cache_ok(ttl=3600 * 4, show_spinner=False)
+def _fetch_close_series_cached(ticker: str, years: int) -> pd.Series:
+    # 联网失败要抛异常，不能返回本地旧数据：返回值会被缓存 4 小时，网恢复了也补不上
+    end = datetime.now()
+    start = pd.Timestamp(end - timedelta(days=int(365.25 * years))).normalize()
+    local, covered_from = _load_local_close(ticker)
+    if local is None or local.empty or covered_from > start + timedelta(days=7):
+        s = _yf_close(ticker, start, end)
+        covered_from = start
+    else:
+        tail = _yf_close(ticker, local.index.max() - timedelta(days=10), end)
+        overlap = local.index.intersection(tail.index)
+        if overlap.empty:
+            raise ValueError(f"{ticker} 本地和新数据没有重叠日期")
+        # 复权价会因新分红整体平移，按重叠日的比例把旧历史对齐到新口径
+        ratio = float((tail[overlap] / local[overlap]).median())
+        s = pd.concat([local[local.index < tail.index.min()] * ratio, tail])
+    _save_local_close(ticker, s, covered_from)
+    return s[s.index >= start]
 
 
 def fetch_close_series(ticker: str, years: int = 10) -> pd.Series:
     """单票复权收盘价。不按工作日过滤——BTC/ETH 周末照常交易，滤掉会漏掉跳空。
 
     与 get_global_data 的区别就在这里，那个函数服务于股票面板，会 dayofweek < 5。
+    历史存 data/price_cache/，每次只补最近一段；补不上就返回本地旧数据，
+    调用方看末日判断是否过期。
     """
     try:
         return _fetch_close_series_cached(ticker, years)
     except Exception:
-        return pd.Series(dtype=float)
+        local, _ = _load_local_close(ticker)
+        if local is None:
+            return pd.Series(dtype=float)
+        start = datetime.now() - timedelta(days=int(365.25 * years))
+        return local[local.index >= start]
 
 
 fetch_close_series.clear = _fetch_close_series_cached.clear
@@ -155,7 +251,7 @@ def _calc_ttm_div_yield(ticker_obj, price: float) -> float:
         return 0.0
 
 
-@st.cache_data(ttl=3600*24)
+@cache_ok(ttl=3600*24)
 def get_stock_metadata(tickers):
     """获取市值和 TTM 真实股息率等公开元数据 (10线程并发版)
 
@@ -183,7 +279,7 @@ def get_stock_metadata(tickers):
 
 
 
-@st.cache_data(ttl=3600*4)
+@cache_ok(ttl=3600*4)
 def get_arena_a_factors(tickers: tuple) -> dict:
     """获取 A 组 ScorecardA 所需避风港因子 (252 日回溯)：
     - fcf_yield:  自由现金流收益率 FCF/MCap (%)，ETF 无 FCF 时回退到股息率
@@ -330,7 +426,7 @@ def get_arena_a_factors(tickers: tuple) -> dict:
     return result
 
 
-@st.cache_data(ttl=3600*4)
+@cache_ok(ttl=3600*4)
 def get_arena_b_factors(tickers: tuple) -> dict:
     """获取 B/Z 组所需慢变量因子：
     - div_yield:          年化股息率 (%)
@@ -425,7 +521,7 @@ def get_arena_b_factors(tickers: tuple) -> dict:
     return result
 
 
-@st.cache_data(ttl=3600*4)
+@cache_ok(ttl=3600*4)
 def get_arena_c_factors(tickers: tuple) -> dict:
     """获取 C 组 ScorecardC 所需特殊因子：
     - earnings_growth: Forward EPS 增速
@@ -485,7 +581,7 @@ def get_arena_c_factors(tickers: tuple) -> dict:
     return result
 
 
-@st.cache_data(ttl=3600*4)
+@cache_ok(ttl=3600*4)
 def get_arena_d_factors(tickers: tuple) -> dict:
     """获取 D 组 ScorecardD 所需三维因子：
     - vol_z:     5日均量 Z-Score（相对60日基准，量价共振烈度）
@@ -545,7 +641,7 @@ def get_arena_d_factors(tickers: tuple) -> dict:
     return result
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_macro_scores(df, clock_g=None, clock_i=None):
     """将公开 DataFrame 发送到云端，换取机密打分结果"""
     try:
@@ -564,7 +660,7 @@ def fetch_macro_scores(df, clock_g=None, clock_i=None):
 
 
 
-@st.cache_data(ttl=3600*4)
+@cache_ok(ttl=3600*4)
 def fetch_rolling_backtest(df, group_assignments: dict, regime_history: dict = None,
                            trim_enabled: bool = True, drift_threshold: float = 0.30,
                            arena_history: dict = None) -> dict:
@@ -595,7 +691,7 @@ def fetch_rolling_backtest(df, group_assignments: dict, regime_history: dict = N
         return {"error": f"滚动回测引擎连接失败: {e}"}
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_funnel_scores(df, tickers, meta_data, theme_heat_dict, macro_scores=None):
     """将沉重的公开数据和参数打包发给云端，换取打分结果"""
     try:
@@ -619,7 +715,7 @@ def fetch_funnel_scores(df, tickers, meta_data, theme_heat_dict, macro_scores=No
         return pd.DataFrame(), 0.0
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_funnel_v2_scores(df, tickers, meta_data, theme_heat_dict, macro_scores=None):
     """v2 跨组竞争漏斗：同一 ticker 可进入多个 Scorecard，返回额外的 cross_group_map。
     
@@ -647,7 +743,7 @@ def fetch_funnel_v2_scores(df, tickers, meta_data, theme_heat_dict, macro_scores
         return pd.DataFrame(), 0.0, {}
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_vcp_analysis(ohlcv_df, lookback_days=180):
     """发送 OHLCV 数据到后端 VCP 分析引擎，获取 VCP 形态诊断与 TWAP 建议"""
     try:
@@ -736,7 +832,7 @@ def _normalize_arena_record(record) -> dict:
     return {"tickers": [], "gate_status": "open", "gate_reason": ""}
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@cache_ok(ttl=60, show_spinner=False)
 def fetch_arena_history() -> dict:
     """从后端读取全量 arena 月度档案。失败时返回 {}。
 
@@ -809,7 +905,7 @@ def compute_macro_regime_api(z_window: int = 750) -> dict:
         return {}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def _compute_macro_regime_cached(z_window: int = 750) -> dict:
     """调用后端 POST /api/v1/macro/compute，后端自拉 yfinance + FRED，返回完整 regime 数据包。
     响应格式：{
@@ -861,7 +957,7 @@ def _compute_macro_regime_cached(z_window: int = 750) -> dict:
 compute_macro_regime_api.clear = _compute_macro_regime_cached.clear
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_macro_radar() -> dict:
     """从后端获取宏观雷达指标（Z-Score/RS/趋势结构）。
     后端自行下载 yfinance 数据并计算，前端零感知。
@@ -875,7 +971,7 @@ def fetch_macro_radar() -> dict:
         return {"success": False, "metrics": [], "spy_mom20": 0.0, "insights": {}}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_macro_radar_timeseries(window: str = "1Y", profile: str = "waveform") -> dict:
     """从后端获取雷达指标历史时序（每日 RS / Z / 复合分），供 Page 0 §1.5/§1.6 使用。
     `window` ∈ {1M, 3M, 6M, 1Y, 5Y, 10Y}——每个窗口用不同 RS/Z 计算尺度
@@ -904,7 +1000,7 @@ def fetch_macro_radar_timeseries(window: str = "1Y", profile: str = "waveform") 
     return {"success": False, "error": str(_last_err), "dates": [], "tickers": {}}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_buyback_relay_timeseries(window: str = "5Y") -> dict:
     """回购股池接力图时序（king_score = 动量 RS_210d + 容量 ADV_63d，池内横截面排名）。
     供「回购股接力」页调用。失败返回 {"success": False, "error": ...}。
@@ -921,7 +1017,7 @@ def fetch_buyback_relay_timeseries(window: str = "5Y") -> dict:
         return {"success": False, "error": str(e), "dates": [], "tickers": {}}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_buyback_fcf_relay_timeseries(window: str = "5Y") -> dict:
     """回购 FCF margin 规则池接力图时序（king_score = 纯 Z(RS_210d)，年度 PIT 池内横截面排名）。
     池子 = 三判据 + FCF margin 前 40，年末重构次年生效。供「回购进攻」页调用。
@@ -939,7 +1035,7 @@ def fetch_buyback_fcf_relay_timeseries(window: str = "5Y") -> dict:
         return {"success": False, "error": str(e), "dates": [], "tickers": {}}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_quality_deep_drawdown() -> dict:
     """优质股深跌：回购 FCF 池回撤 ≥40% 信号 + 当年池回撤排行 + 回测统计。失败返回 {"success": False, ...}。"""
     try:
@@ -950,7 +1046,7 @@ def fetch_quality_deep_drawdown() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_long_slope_roic() -> dict:
     """长坡 ROIC 持有池：当前候选 + 留档回测 + 11 题总评。失败返回 {"success": False, ...}。"""
     try:
@@ -961,7 +1057,7 @@ def fetch_long_slope_roic() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def _fetch_buyback_stable_relay_timeseries_cached(window: str = "5Y") -> dict:
     """page 8 ROIC 稳定规则池（判据1+不稀释门+ROIC≥10%+ROIC 前 40，排名轴 roic）接力图时序。
     失败返回 {"success": False, "error": ...}。
@@ -995,7 +1091,7 @@ def fetch_buyback_stable_relay_timeseries(window: str = "5Y") -> dict:
 fetch_buyback_stable_relay_timeseries.clear = _fetch_buyback_stable_relay_timeseries_cached.clear
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_logr2_stable_pool() -> dict:
     """logR² 稳定页：年度 PIT 带鱼池 + 月末滚动 5Y logR2 面板。失败返回 {"success": False}。"""
     try:
@@ -1006,7 +1102,7 @@ def fetch_logr2_stable_pool() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_etf_tsmom() -> dict:
     """ETF 时序动量轮动（round32 V4）：当前持仓、预览、信号表、回测净值。失败返回 {"success": False}。"""
     try:
@@ -1017,7 +1113,7 @@ def fetch_etf_tsmom() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_factor_attribution(navs_json: str, region: str = "USA") -> dict:
     """SPY + QMJ + UMD 超额收益拆解。navs_json = {曲线名: {"YYYY-MM-DD": nav}} 的 JSON 串（字符串便于缓存）。"""
     try:
@@ -1029,7 +1125,7 @@ def fetch_factor_attribution(navs_json: str, region: str = "USA") -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_sector_leaders() -> dict:
     """行业龙头分散页：逐年名单 + 各行业候选前 3 明细 + 回测与稳健性。失败返回 {"success": False}。"""
     try:
@@ -1040,7 +1136,7 @@ def fetch_sector_leaders() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_theme_clusters(start: str = "2016-01") -> dict:
     """主题簇演化页：逐月合格簇 + 藤的延续/分叉/死亡。失败返回 {"success": False}。"""
     try:
@@ -1052,7 +1148,7 @@ def fetch_theme_clusters(start: str = "2016-01") -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_tech_leader_relay_timeseries(window: str = "5Y") -> dict:
     """科技龙头池接力图时序（king_score = 纯动量 Z(RS_210d)，池内横截面排名）。
     母体 = 美股 + 美股 ADR 的科技龙头，与回购池独立。供「科技龙头」页调用。
@@ -1070,7 +1166,7 @@ def fetch_tech_leader_relay_timeseries(window: str = "5Y") -> dict:
         return {"success": False, "error": str(e), "dates": [], "tickers": {}}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_sp500_pit_relay_timeseries(window: str = "5Y") -> dict:
     """标普500 PIT 动态池接力图时序：母体 = S&P500 每月真实历史成分（含退市，2016-01 起），
     每月只在当月成分内横截面排名。返回同时含 sp500_membership 字段供前端按月 mask king_m。
@@ -1088,7 +1184,7 @@ def fetch_sp500_pit_relay_timeseries(window: str = "5Y") -> dict:
         return {"success": False, "error": str(e), "dates": [], "tickers": {}}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_sp500_breadth() -> dict:
     """标普500 成分股站上 50/200 日均线占比（日频，PIT 成分）。失败返回 {"success": False, ...}。"""
     try:
@@ -1099,7 +1195,7 @@ def fetch_sp500_breadth() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_ad_line() -> dict:
     """全美股涨跌线 + SPY（日频）。失败返回 {"success": False, ...}。"""
     try:
@@ -1110,7 +1206,7 @@ def fetch_ad_line() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_hy_spread() -> dict:
     """高收益债利差 + 联邦基金利率 DFF（日频，FRED）。失败返回 {"success": False, ...}。"""
     try:
@@ -1121,7 +1217,7 @@ def fetch_hy_spread() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_inflation_rates() -> dict:
     """整体 / 核心 CPI、核心 PCE 同比和核心 CPI 近三月年化（月）+ WTI、联邦基金利率上限、2 年期美债、实际利率（日）。失败返回 {"success": False, ...}。"""
     try:
@@ -1132,7 +1228,7 @@ def fetch_inflation_rates() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4, show_spinner=False)
+@cache_ok(ttl=3600 * 4, show_spinner=False)
 def fetch_gold_macro() -> dict:
     """1968 起月度金价 vs DXY / CPI / 利率 / 实际利率 + 阶段涨跌。失败返回 {"success": False, ...}。"""
     try:
@@ -1143,7 +1239,7 @@ def fetch_gold_macro() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_fomc_odds() -> dict:
     """逐次议息的市场概率：联邦基金期货换算的累计变动 + Kalshi 五档分布。失败返回 {"success": False, ...}。"""
     try:
@@ -1154,7 +1250,7 @@ def fetch_fomc_odds() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_margin_debt() -> dict:
     """FINRA 美股融资余额（月，十亿美元）+ 同比。失败返回 {"success": False, ...}。"""
     try:
@@ -1165,7 +1261,7 @@ def fetch_margin_debt() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_ndx100_pit_relay_timeseries(window: str = "5Y") -> dict:
     """纳指100 PIT 动态池接力图时序：母体 = NASDAQ-100 每月真实历史成分（含退市，2016-01 起，
     Wikipedia 逆推），每月只在当月成分内横截面排名。返回含 ndx100_membership 供前端按月 mask king_m。
@@ -1183,7 +1279,7 @@ def fetch_ndx100_pit_relay_timeseries(window: str = "5Y") -> dict:
         return {"success": False, "error": str(e), "dates": [], "tickers": {}}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_alt_assets_pit_relay_timeseries(window: str = "5Y") -> dict:
     """另类资产 PIT 接力图时序（科技龙头页第三池）：加密/贵金属/大宗/矿股 + 合成 BTCX，
     membership 每月全含（alt_membership），前端与 sp500∪ndx100 合并池 union。
@@ -1201,7 +1297,7 @@ def fetch_alt_assets_pit_relay_timeseries(window: str = "5Y") -> dict:
         return {"success": False, "error": str(e), "dates": [], "tickers": {}}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_factor_relay_timeseries(window: str = "5Y") -> dict:
     """因子 ETF 轮动接力图时序（横截面母体 = 因子 ETF 池，返回原始 rs / adv_63d，
     前端按滑块自调容量权重重算 king_score）。供「因子轮动」页调用。
@@ -1219,7 +1315,7 @@ def fetch_factor_relay_timeseries(window: str = "5Y") -> dict:
         return {"success": False, "error": str(e), "dates": [], "tickers": {}}
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_changepoint() -> dict:
     """从后端获取变点检测数据包（多变量 CUSUM）。
     Render 冷启动 502/504 时自动重试一次。失败返回 {"success": False, "error": ...}。
@@ -1242,7 +1338,7 @@ def fetch_changepoint() -> dict:
     return {"success": False, "error": str(last_exc)}
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_sector_rotation() -> dict:
     """从后端获取板块轮动剧本数据包（11 板块 RS 匹配 4 剧本模板）。
     Render 冷启动 502/504 时自动重试一次。失败返回 {"success": False, "error": ...}。
@@ -1265,7 +1361,7 @@ def fetch_sector_rotation() -> dict:
     return {"success": False, "error": str(last_exc)}
 
 
-@st.cache_data(ttl=1800)
+@cache_ok(ttl=1800)
 def fetch_spx_breakdown(period: str = "ytd", start: str | None = None, grouping: str = "sector") -> dict:
     """大盘分解：S&P 500 按行业拆涨跌和贡献。start 给了就忽略 period；grouping = sector / theme / industry。"""
     try:
@@ -1277,7 +1373,7 @@ def fetch_spx_breakdown(period: str = "ytd", start: str | None = None, grouping:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_ff_history() -> dict:
     """百年风格：Ken French 12 行业权重 / 贡献、6 因子十年溢价、动量多头。"""
     try:
@@ -1288,7 +1384,7 @@ def fetch_ff_history() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_trend_slope(scope: str = "union", extra: str = "", price: str = "net",
                       edge_a: float = 15.0, edge_b: float = 25.0, cap_months: int = 12) -> dict:
     """斜率分档：带鱼池每只票平稳段的年化斜率和 A/B/C 档，附近 cap_months 个月相对 SPY 的捕获率。"""
@@ -1304,7 +1400,7 @@ def fetch_trend_slope(scope: str = "union", extra: str = "", price: str = "net",
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_biz_watch(min_score: int = 14, min_slope: float = 8.0, top_n: int = 16, holdings: str = "") -> dict:
     """生意盯盘：现役表斜率 / Ulcer / PE 分位候选表 + 持仓跌破提示。"""
     try:
@@ -1317,7 +1413,7 @@ def fetch_biz_watch(min_score: int = 14, min_slope: float = 8.0, top_n: int = 16
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_trend_slope_detail(ticker: str, price: str = "net", start: str | None = None) -> dict:
     """单票周线 + 拟合线（自动段 / 手填起点段）。"""
     try:
@@ -1331,7 +1427,7 @@ def fetch_trend_slope_detail(ticker: str, price: str = "net", start: str | None 
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_dynasty_leaders(sector_etf: str, start: str, end: str, top_n: int = 3) -> dict:
     """给定一段板块连续金块期 (sector_etf, start, end),返回该 GICS sector 成分股
     按超额收益 (个股累计涨幅 − 板块 ETF 累计涨幅) 排序的 Top N 龙头。
@@ -1349,7 +1445,7 @@ def fetch_dynasty_leaders(sector_etf: str, start: str, end: str, top_n: int = 3)
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_sector_leader_history(
     sector_etf: str, window: str = "3Y",
     lookback_months: int = 6, top_n: int = 3,
@@ -1387,7 +1483,7 @@ def fetch_sector_leader_history(
     return {"success": False, "error": str(last_exc)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_dynasty_double_dragon(
     window: str = "5Y",
     signal: str = "12m",
@@ -1442,7 +1538,7 @@ def fetch_dynasty_double_dragon(
     return {"success": False, "error": str(last_exc)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_dynasty_gold_leader(
     window: str = "5Y",
     rebalance: bool = False,
@@ -1503,7 +1599,7 @@ def fetch_dynasty_gold_leader(
     return {"success": False, "error": str(last_exc)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_dynasty_relay_selection(
     window: str = "5Y",
     groups: str = "C,D",
@@ -1548,7 +1644,7 @@ def fetch_dynasty_relay_selection(
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_dynasty_relay_selection_batch(
     window: str = "5Y",
     groups: str = "C,D",
@@ -1585,7 +1681,7 @@ def fetch_dynasty_relay_selection_batch(
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=6 * 3600)
+@cache_ok(ttl=6 * 3600)
 def fetch_theme_holdings_status() -> dict:
     """从后端获取 14 个主题 ETF 的 holdings 数据源状态（source/provider/as_of_date/is_fallback/is_stale）。
     缓存 6h。失败返回 {"success": False, "error": ...}。
@@ -1601,7 +1697,7 @@ def fetch_theme_holdings_status() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=24 * 3600)
+@cache_ok(ttl=24 * 3600)
 def fetch_etf_meta() -> dict:
     """从后端获取所有 sector ETF 的 AUM + ADV, 供 Page 0 §1.6 王朝接力图 Y 轴标注 + hover 用。
     返回 {"success": bool, "asof": "YYYY-MM-DD",
@@ -1619,7 +1715,7 @@ def fetch_etf_meta() -> dict:
         return {"success": False, "error": str(e), "tickers": {}}
 
 
-@st.cache_data(ttl=300)
+@cache_ok(ttl=300)
 def fetch_current_regime() -> dict:
     """从后端 universe.db 读取最新 macro regime 数据包。失败时返回 {}。
     TTL=300s（5 分钟），Page 1 写入后可主动调 fetch_current_regime.clear() 使缓存失效。
@@ -1651,7 +1747,7 @@ def push_macro_regime(payload: dict) -> bool:
 # 3c. ABCD 筛选结果缓存 API 客户端
 # ==========================================
 
-@st.cache_data(ttl=300)
+@cache_ok(ttl=300)
 def fetch_screen_results() -> dict:
     """从后端 universe.db 读取最新 ABCD 分类 + Arena 竞选结果。失败时返回 {}。"""
     try:
@@ -1739,7 +1835,7 @@ def run_classification_api(
         return {"success": False, "error": str(exc)}
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
+@cache_ok(ttl=1800, show_spinner=False)
 def get_arena_a_scores(tickers: tuple, meta_data_json: str = "") -> dict:
     """调用后端 /api/v1/arena/score_a，返回 {"scores": {ticker: float}, "breakdowns": {ticker: {...}}}。
 
@@ -2234,7 +2330,7 @@ def fetch_l2_l3_detail(days=7):
     return _narrative_get("/api/v1/narrative/l2_l3_detail", params={"days": days})
 
 
-@st.cache_data(ttl=60)
+@cache_ok(ttl=60)
 def fetch_l2_radar_snapshot(snapshot_date: str):
     return _narrative_get("/api/v1/narrative/l2_radar_snapshot", params={"snapshot_date": snapshot_date})
 
@@ -2255,7 +2351,7 @@ def fetch_l2_daily_profile(l2_sector: str, days: int = 180):
                           params={"l2_sector": l2_sector, "days": days})
 
 
-@st.cache_data(ttl=60)
+@cache_ok(ttl=60)
 def fetch_tfidf_terms(days=7, top_k=50, show_all=False):
     return _narrative_get("/api/v1/narrative/tfidf_terms",
                           params={"days": days, "top_k": top_k, "show_all": show_all})
@@ -2290,7 +2386,7 @@ def fetch_slow_clock_status():
     return _narrative_get("/api/v1/narrative/slow_clock_status")
 
 
-@st.cache_data(ttl=60)
+@cache_ok(ttl=60)
 def fetch_narrative_sector_heat(days=7):
     return _narrative_get("/api/v1/narrative/sector_heat", params={"days": days})
 
@@ -2299,7 +2395,7 @@ def fetch_narrative_sector_heat(days=7):
 # 4. CIO 观察池 (Watchlist)
 # ==========================================
 
-@st.cache_data(ttl=30)
+@cache_ok(ttl=30)
 def fetch_cio_watchlist():
     return _narrative_get("/api/v1/arena/watchlist")
 
@@ -2325,13 +2421,13 @@ def update_cio_watchlist_notes(ticker, notes):
 # 5. Alpaca 数据增强
 # ==========================================
 
-@st.cache_data(ttl=300)
+@cache_ok(ttl=300)
 def get_alpaca_ticker_news(ticker, limit=5):
     return _narrative_get("/api/v1/alpaca/ticker_news",
                           params={"ticker": ticker, "limit": limit})
 
 
-@st.cache_data(ttl=60)
+@cache_ok(ttl=60)
 def get_ticker_cooccurrence(ticker, days=7):
     return _narrative_get("/api/v1/narrative/ticker_cooccurrence",
                           params={"ticker": ticker, "days": days})
@@ -2348,7 +2444,7 @@ def get_batch_ticker_cooccurrence(tickers: list, days: int = 7) -> dict:
     return result
 
 
-@st.cache_data(ttl=60)
+@cache_ok(ttl=60)
 def get_alpaca_snapshots(tickers_tuple):
     """tickers_tuple: tuple of ticker strings (hashable for cache)。"""
     symbols = ",".join(tickers_tuple)
@@ -2359,7 +2455,7 @@ def get_alpaca_snapshots(tickers_tuple):
 # 6. ETF 相对强度 (前端 yfinance 计算)
 # ==========================================
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def get_etf_rs20d(tickers: tuple) -> dict:
     """计算各 ETF 近 20 日相对 SPY 超额收益，用于 L2 板块偏离检测。"""
     import numpy as np
@@ -2449,7 +2545,7 @@ def post_ticker_affinity_batch_approve(items):
 # D 组日级快照 — 历史存储与只读查询
 # ==========================================
 
-@st.cache_data(ttl=60, show_spinner=False)
+@cache_ok(ttl=60, show_spinner=False)
 def fetch_d_today_snap_date() -> str | None:
     """GET /api/v1/d_history/today → 当前交易日 snap_date。"""
     try:
@@ -2460,7 +2556,7 @@ def fetch_d_today_snap_date() -> str | None:
         return None
 
 
-@st.cache_data(ttl=30, show_spinner=False)
+@cache_ok(ttl=30, show_spinner=False)
 def fetch_d_history_dates(limit: int = 90) -> dict:
     """GET /api/v1/d_history/dates"""
     try:
@@ -2472,7 +2568,7 @@ def fetch_d_history_dates(limit: int = 90) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@cache_ok(ttl=300, show_spinner=False)
 def fetch_d_history_momentum(date: str, status: str = "actual") -> dict:
     """GET /api/v1/d_history/momentum"""
     try:
@@ -2484,7 +2580,7 @@ def fetch_d_history_momentum(date: str, status: str = "actual") -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@cache_ok(ttl=300, show_spinner=False)
 def fetch_d_history_resonance(date: str, status: str = "actual") -> dict:
     """GET /api/v1/d_history/resonance"""
     try:
@@ -2548,7 +2644,7 @@ def fetch_d_history_backfill_status() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=30, show_spinner=False)
+@cache_ok(ttl=30, show_spinner=False)
 def fetch_d_long_history_preflight(windows: list[int] | tuple[int, ...] = (60, 90, 120)) -> dict:
     """GET /api/v1/d_history/long_backfill/preflight。"""
     try:
@@ -2607,7 +2703,7 @@ def fetch_d_long_history_status() -> dict:
 # D 组共振守擂
 # ---------------------------------------------------------------------------
 
-@st.cache_data(ttl=300)
+@cache_ok(ttl=300)
 def fetch_d_conviction_today() -> dict:
     """GET /api/v1/d_endurance/today"""
     try:
@@ -2618,7 +2714,7 @@ def fetch_d_conviction_today() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=300)
+@cache_ok(ttl=300)
 def fetch_d_conviction_history(date: str) -> dict:
     """GET /api/v1/d_endurance/history?date=YYYY-MM-DD"""
     try:
@@ -2630,7 +2726,7 @@ def fetch_d_conviction_history(date: str) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=300)
+@cache_ok(ttl=300)
 def fetch_l2_state(as_of_date: str | None = None) -> dict:
     """GET /api/v1/rotation/state"""
     params = {}
@@ -2695,7 +2791,7 @@ def ensure_d_snapshot_latest(snap_date: str | None = None, force: bool = False) 
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=300)
+@cache_ok(ttl=300)
 def fetch_ticker_factor_snapshot(
     as_of_date: str | None = None,
     ticker: str | None = None,
@@ -2718,7 +2814,7 @@ def fetch_ticker_factor_snapshot(
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=180)
+@cache_ok(ttl=180)
 def fetch_narrative_momentum(as_of_date: str | None = None, days: int = 30) -> dict:
     """GET /api/v1/narrative_momentum。供 page2 Tab5 升维共振模式使用。"""
     params: dict = {"days": days}
@@ -2733,7 +2829,7 @@ def fetch_narrative_momentum(as_of_date: str | None = None, days: int = 30) -> d
         return {"success": False, "error": str(e), "data": []}
 
 
-@st.cache_data(ttl=180)
+@cache_ok(ttl=180)
 def fetch_narrative_v3_coverage() -> dict:
     """GET /api/v1/narrative_v3/coverage。"""
     try:
@@ -2744,7 +2840,7 @@ def fetch_narrative_v3_coverage() -> dict:
         return {"success": False, "error": str(e), "latest_common_date": None, "sources": {}}
 
 
-@st.cache_data(ttl=180)
+@cache_ok(ttl=180)
 def fetch_narrative_v3_rotation(
     as_of_date: str | None = None,
     days: int = 90,
@@ -2763,7 +2859,7 @@ def fetch_narrative_v3_rotation(
         return {"success": False, "error": str(e), "data": [], "state_buckets": {}}
 
 
-@st.cache_data(ttl=180)
+@cache_ok(ttl=180)
 def fetch_narrative_v3_events(as_of_date: str | None = None, days: int = 30) -> dict:
     """GET /api/v1/narrative_v3/events。"""
     params: dict = {"days": days}
@@ -2778,7 +2874,7 @@ def fetch_narrative_v3_events(as_of_date: str | None = None, days: int = 30) -> 
         return {"success": False, "error": str(e), "events": []}
 
 
-@st.cache_data(ttl=180)
+@cache_ok(ttl=180)
 def fetch_narrative_v3_l2_detail(
     l2_sector: str,
     as_of_date: str | None = None,
@@ -2818,7 +2914,7 @@ def trigger_narrative_v3_backfill(days: int = 90, force: bool = False) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=600)
+@cache_ok(ttl=600)
 def fetch_narrative_episodes(
     as_of_date: str | None = None,
     days: int = 90,
@@ -2848,7 +2944,7 @@ def fetch_narrative_episodes(
         return {"success": False, "error": str(e), "episodes": []}
 
 
-@st.cache_data(ttl=600)
+@cache_ok(ttl=600)
 def fetch_narrative_handoffs(
     as_of_date: str | None = None,
     days: int = 90,
@@ -2876,7 +2972,7 @@ def fetch_narrative_handoffs(
         return {"success": False, "error": str(e), "handoffs": []}
 
 
-@st.cache_data(ttl=600)
+@cache_ok(ttl=600)
 def fetch_market_regime(as_of_date: str | None = None) -> dict:
     """GET /api/v1/narrative_v3/market_regime。"""
     params: dict = {}
@@ -2894,7 +2990,7 @@ def fetch_market_regime(as_of_date: str | None = None) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=600)
+@cache_ok(ttl=600)
 def fetch_sequence_strip(as_of_date: str | None = None, days: int = 90) -> dict:
     """GET /api/v1/narrative_v3/sequence_strip。"""
     params: dict = {"days": days}
@@ -2912,7 +3008,7 @@ def fetch_sequence_strip(as_of_date: str | None = None, days: int = 90) -> dict:
         return {"success": False, "error": str(e), "segments": []}
 
 
-@st.cache_data(ttl=600)
+@cache_ok(ttl=600)
 def fetch_l2_episode_detail(
     l2_sector: str,
     as_of_date: str | None = None,
@@ -3226,7 +3322,7 @@ def gbdt_shap_detail_oos(
         return {"success": False, "error": str(exc)}
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@cache_ok(ttl=60, show_spinner=False)
 def fetch_gbdt_history() -> dict:
     """从后端读取全量 GBDT 月度档案（镜像 fetch_arena_history）。
 
@@ -3252,7 +3348,7 @@ def fetch_gbdt_history() -> dict:
         return {}
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@cache_ok(ttl=60, show_spinner=False)
 def fetch_gbdt_oos_history() -> dict:
     """从后端读取 OOS（walk-forward）回放档案，格式同 fetch_gbdt_history。"""
     try:
@@ -3272,7 +3368,7 @@ def fetch_gbdt_oos_history() -> dict:
         return {}
 
 
-@st.cache_data(ttl=3600 * 4, show_spinner=False)
+@cache_ok(ttl=3600 * 4, show_spinner=False)
 def fetch_gbdt_oos_prices(tickers: tuple) -> dict:
     """从后端读 OOS 回测持仓票的股息复权日线（Sharadar，含退市票）。
 
@@ -3318,7 +3414,7 @@ def save_gbdt_state(grade: str, state: dict, holders: list) -> bool:
         return False
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_fundamentals_manifest() -> dict:
     try:
         r = requests.get(f"{API_BASE_URL}/api/v1/fundamentals/manifest", timeout=15)
@@ -3327,7 +3423,7 @@ def fetch_fundamentals_manifest() -> dict:
         return {"success": False, "error": str(e), "tickers": []}
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_fundamentals(ticker: str) -> dict:
     try:
         # 关注股以外的票后端要现算（Sharadar 查询 + yfinance 补最新季度），实测 1~4 秒，
@@ -3340,7 +3436,7 @@ def fetch_fundamentals(ticker: str) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=86400)
+@cache_ok(ttl=86400)
 def fetch_estimate_quarters(ticker: str) -> dict:
     """历史时点季度预期（Alpha Vantage，2017 至今）。免费层 25 次/天，后端已按周缓存。"""
     try:
@@ -3350,7 +3446,7 @@ def fetch_estimate_quarters(ticker: str) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=86400)
+@cache_ok(ttl=86400)
 def fetch_retail_kpi(ticker: str) -> dict:
     """零售股同店销售 / 客流 / 客单价（SEC 8-K 提取），不在零售名单返回 success=False。"""
     try:
@@ -3360,7 +3456,7 @@ def fetch_retail_kpi(ticker: str) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_estimates(ticker: str, refresh: int = 1) -> dict:
     """分析师一致预期 + 90 天修正曲线。后端实时拉 yfinance，单只 5-8 秒。"""
     try:
@@ -3382,13 +3478,13 @@ def _h13f_get(path: str, params: dict, timeout: int = 60) -> dict:
         return {"success": False, "error": str(e), "rows": []}
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_h13f_meta() -> dict:
     """报告期清单 + 名单机构（中文名/类别）。"""
     return _h13f_get("/api/v1/holdings13f/meta", {}, timeout=30)
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_h13f_investors(quarter: str, category: str | None = None, curated: bool = True,
                          min_tickers: int = 1, max_tickers: int = 100000,
                          min_value: float = 0.0) -> dict:
@@ -3398,13 +3494,13 @@ def fetch_h13f_investors(quarter: str, category: str | None = None, curated: boo
     })
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_h13f_holdings(investor: str, quarter: str) -> dict:
     return _h13f_get("/api/v1/holdings13f/holdings",
                      {"investor": investor, "quarter": quarter})
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_h13f_consensus(quarter: str, min_holders: int = 10, category: str | None = None,
                          curated: bool = True, stocks_only: bool = True,
                          min_tickers: int = 5, max_tickers: int = 120,
@@ -3416,7 +3512,7 @@ def fetch_h13f_consensus(quarter: str, min_holders: int = 10, category: str | No
     })
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_h13f_new_positions(quarter: str, min_new_holders: int = 2,
                              category: str | None = None, curated: bool = True,
                              stocks_only: bool = True, exclude_universe: bool = False,
@@ -3430,7 +3526,7 @@ def fetch_h13f_new_positions(quarter: str, min_new_holders: int = 2,
     })
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_h13f_ticker(ticker: str, quarter: str, curated: bool = True,
                       category: str | None = None) -> dict:
     return _h13f_get("/api/v1/holdings13f/ticker", {
@@ -3438,7 +3534,7 @@ def fetch_h13f_ticker(ticker: str, quarter: str, curated: bool = True,
     })
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_h13f_leaderboard(years: int = 10, min_quarters: int = 8,
                            category: str | None = None, curated: bool = True) -> dict:
     """机构历史业绩排行，附 SPY 同期对照。"""
@@ -3448,14 +3544,14 @@ def fetch_h13f_leaderboard(years: int = 10, min_quarters: int = 8,
     }, timeout=120)
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_h13f_curve(investorname: str, years: int = 10) -> dict:
     """单家机构的逐季净值曲线。"""
     return _h13f_get("/api/v1/holdings13f/curve",
                      {"investorname": investorname, "years": years})
 
 
-@st.cache_data(ttl=1800)
+@cache_ok(ttl=1800)
 def fetch_congress_trades(days: int = 180, ticker: str | None = None,
                           member: str | None = None, stocks_only: bool = True) -> dict:
     return _h13f_get("/api/v1/congress/trades", {
@@ -3463,19 +3559,19 @@ def fetch_congress_trades(days: int = 180, ticker: str | None = None,
     }, timeout=30)
 
 
-@st.cache_data(ttl=1800)
+@cache_ok(ttl=1800)
 def fetch_congress_hot(days: int = 90, min_members: int = 2) -> dict:
     return _h13f_get("/api/v1/congress/hot",
                      {"days": days, "min_members": min_members}, timeout=30)
 
 
-@st.cache_data(ttl=1800)
+@cache_ok(ttl=1800)
 def fetch_insider_clusters(days: int = 180, mcap_only: bool = True) -> dict:
     return _h13f_get("/api/v1/insider/clusters",
                      {"days": days, "mcap_only": mcap_only}, timeout=60)
 
 
-@st.cache_data(ttl=1800)
+@cache_ok(ttl=1800)
 def fetch_insider_trades(days: int = 90, ticker: str | None = None, code: str = "P") -> dict:
     return _h13f_get("/api/v1/insider/trades",
                      {"days": days, "ticker": ticker, "code": code}, timeout=60)
@@ -3485,13 +3581,13 @@ def fetch_insider_trades(days: int = 90, ticker: str | None = None, code: str = 
 # 行业估值分位（页面 10_行业PE）
 # 后端读预计算 parquet，毫秒级，缓存放长一点
 # ==========================================
-@st.cache_data(ttl=3600 * 12)
+@cache_ok(ttl=3600 * 12)
 def fetch_valuation_universe() -> dict:
     """下拉用：sector / industry 名单 + 指标清单 + 数据截止月。"""
     return _h13f_get("/api/v1/valuation/universe", {}, timeout=20)
 
 
-@st.cache_data(ttl=3600 * 12)
+@cache_ok(ttl=3600 * 12)
 def fetch_valuation_snapshot(metric: str = "pe", level: str = "industry",
                              min_n: int = 5) -> dict:
     """当期各行业估值分位排行。"""
@@ -3499,7 +3595,7 @@ def fetch_valuation_snapshot(metric: str = "pe", level: str = "industry",
                      {"metric": metric, "level": level, "min_n": min_n}, timeout=20)
 
 
-@st.cache_data(ttl=3600 * 12)
+@cache_ok(ttl=3600 * 12)
 def fetch_valuation_members(groups: tuple, metric: str = "pe",
                             level: str = "industry") -> dict:
     """指定行业当期每家公司的估值点。groups 传 tuple 才能被 st.cache_data 哈希。"""
@@ -3508,7 +3604,7 @@ def fetch_valuation_members(groups: tuple, metric: str = "pe",
                      timeout=20)
 
 
-@st.cache_data(ttl=3600 * 12)
+@cache_ok(ttl=3600 * 12)
 def fetch_valuation_history(group: str, metric: str = "pe", level: str = "industry",
                             ticker: str | None = None, start: str = "2015-01") -> dict:
     """行业历史分位带 + 可选叠加个股线。"""
@@ -3517,44 +3613,44 @@ def fetch_valuation_history(group: str, metric: str = "pe", level: str = "indust
                       "ticker": ticker, "start": start}, timeout=20)
 
 
-@st.cache_data(ttl=3600 * 12)
+@cache_ok(ttl=3600 * 12)
 def fetch_valuation_sector_history(metric: str = "pe", start: str = "2000-01") -> dict:
     """11 个大类行业历史中位数。"""
     return _h13f_get("/api/v1/valuation/sector_history",
                      {"metric": metric, "start": start}, timeout=20)
 
 
-@st.cache_data(ttl=3600 * 12)
+@cache_ok(ttl=3600 * 12)
 def fetch_valuation_concentration(start: str = "2005-12") -> dict:
     """板块涨幅集中度：市值加权(≈ETF) − 成员中位收益 + 跑赢占比。"""
     return _h13f_get("/api/v1/valuation/concentration", {"start": start}, timeout=20)
 
 
-@st.cache_data(ttl=3600 * 12)
+@cache_ok(ttl=3600 * 12)
 def fetch_valuation_aggregate(ticker: str | None = None, start: str = "1999-01") -> dict:
     """整体市盈率（总市值÷总利润）：大盘体温 + 大类热力图 + 个股溢价。"""
     return _h13f_get("/api/v1/valuation/aggregate", {"ticker": ticker, "start": start}, timeout=30)
 
 
-@st.cache_data(ttl=3600 * 12)
+@cache_ok(ttl=3600 * 12)
 def fetch_valuation_cape() -> dict:
     """Shiller 市盈率（CAPE）1881 至今。"""
     return _h13f_get("/api/v1/valuation/cape", {}, timeout=20)
 
 
-@st.cache_data(ttl=3600 * 12)
+@cache_ok(ttl=3600 * 12)
 def fetch_valuation_lookup(ticker: str) -> dict:
     """票 → 所属 sector / industry。"""
     return _h13f_get("/api/v1/valuation/lookup", {"ticker": ticker}, timeout=20)
 
 
-@st.cache_data(ttl=3600 * 12)
+@cache_ok(ttl=3600 * 12)
 def fetch_benchmark_tickers(tickers: tuple) -> dict:
     """票 → 达莫达兰行业基准。tickers 传 tuple 才能被 st.cache_data 哈希。"""
     return _h13f_get("/api/v1/benchmark/tickers", {"tickers": ",".join(tickers)}, timeout=20)
 
 
-@st.cache_data(ttl=3600 * 12)
+@cache_ok(ttl=3600 * 12)
 def fetch_benchmark_erp() -> dict:
     """美国隐含 ERP 序列 + 国家 ERP 表。"""
     return _h13f_get("/api/v1/benchmark/erp", {}, timeout=20)
@@ -3575,7 +3671,7 @@ def clear_valuation_caches():
 # ==========================================
 # 币圈再平衡监控（后端 crypto/rebalance_monitor.py）
 # ==========================================
-@st.cache_data(ttl=600)
+@cache_ok(ttl=600)
 def fetch_crypto_rebalance(holdings: tuple[tuple[str, float], ...], band: float) -> dict:
     """持仓传 tuple 而不是 dict,让 cache_data 能算出稳定的 key。"""
     try:
@@ -3589,7 +3685,7 @@ def fetch_crypto_rebalance(holdings: tuple[tuple[str, float], ...], band: float)
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=1800)
+@cache_ok(ttl=1800)
 def fetch_crypto_universe() -> dict:
     """价格数据里有哪些标的、各自从哪天起。"""
     try:
@@ -3600,7 +3696,7 @@ def fetch_crypto_universe() -> dict:
         return {"success": False, "error": str(e), "assets": []}
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_crypto_research_summary() -> dict:
     """回测汇总表,给页面底部折叠区当依据。"""
     try:
@@ -3620,7 +3716,7 @@ def clear_crypto_rebalance_caches():
 # ==========================================
 # BTC 抄底区（后端 crypto/bottom_zone.py）
 # ==========================================
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_crypto_bottom_zone(years: float | None = None) -> dict:
     """浮盈/已实现市值时序 + 4 年滚动通道 + 抄底区标记。"""
     try:
@@ -3634,7 +3730,7 @@ def fetch_crypto_bottom_zone(years: float | None = None) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_crypto_ssa_cycle() -> dict:
     """BTC 幂律趋势 + 残差 SSA 外推 1 年，附历次重测记录（后端 crypto/ssa_cycle.py）。"""
     try:
@@ -3647,7 +3743,7 @@ def fetch_crypto_ssa_cycle() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600 * 4)
+@cache_ok(ttl=3600 * 4)
 def fetch_crypto_vmd_cycle() -> dict:
     """BTC 幂律趋势 + 残差 VMD 大势/小势两层，外推 1 年，附小势实时拐点（后端 crypto/vmd_cycle.py）。"""
     try:
@@ -3660,7 +3756,7 @@ def fetch_crypto_vmd_cycle() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=3600)
+@cache_ok(ttl=3600)
 def fetch_crypto_vmd_cta() -> dict:
     """BTC VMD 第 4/3/2 层实时拐点 + 4h/日/周 K 线（后端 crypto/vmd_cta.py）。"""
     try:
@@ -3676,7 +3772,7 @@ def fetch_crypto_vmd_cta() -> dict:
 # ==========================================
 # 实盘账本（后端 portfolio_book.py）
 # ==========================================
-@st.cache_data(ttl=300)
+@cache_ok(ttl=300)
 def fetch_portfolio_summary() -> dict:
     """份额法净值 + 持仓 + 再平衡目标 + 周报文本。"""
     try:
@@ -3689,7 +3785,7 @@ def fetch_portfolio_summary() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=60)
+@cache_ok(ttl=60)
 def fetch_portfolio_ledger() -> dict:
     """交易流水 + 出入金流水。"""
     try:
@@ -3702,7 +3798,7 @@ def fetch_portfolio_ledger() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=300)
+@cache_ok(ttl=300)
 def fetch_portfolio_thesis() -> dict:
     """持仓论点卡 + 探针当前值。"""
     try:
@@ -3713,7 +3809,7 @@ def fetch_portfolio_thesis() -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=300)
+@cache_ok(ttl=300)
 def fetch_portfolio_watch(days: int = 14) -> dict:
     """持仓盯盘：每只最近运行、材料、深判记录。"""
     try:
@@ -3724,7 +3820,7 @@ def fetch_portfolio_watch(days: int = 14) -> dict:
         return {"success": False, "error": str(e)}
 
 
-@st.cache_data(ttl=300)
+@cache_ok(ttl=300)
 def fetch_portfolio_tax(year: int) -> dict:
     """ABCD 账本按年的中国个税估算。"""
     try:

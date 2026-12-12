@@ -179,6 +179,8 @@ px = fetch_close_series(ticker, years)
 if px.empty:
     st.error(f"拿不到 {ticker} 的价格。")
     st.stop()
+if (pd.Timestamp.now() - px.index.max()).days > 4:
+    st.warning(f"{ticker} 联网更新失败，用本地数据，截至 {px.index.max():%Y-%m-%d}。")
 
 df = liq.join(px.rename("price"), how="inner").dropna()
 df = df[df.index >= df.index.max() - pd.Timedelta(days=int(365.25 * years))]
