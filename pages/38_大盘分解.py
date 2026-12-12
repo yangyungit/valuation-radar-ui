@@ -8,7 +8,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from api_client import fetch_ff_history, fetch_spx_breakdown
+from api_client import fetch_close_series, fetch_ff_history, fetch_spx_breakdown
 
 st.set_page_config(page_title="大盘分解", layout="wide", page_icon="🧩")
 
@@ -20,6 +20,8 @@ PALETTE = ["#d9442b", "#3b6fd6", "#0b6b3a", "#7b4fc9", "#e08a00", "#00a3a3", "#c
 PERIODS = {"今年以来": "ytd", "本月": "mtd", "近 1 周": "1w", "近 1 月": "1m", "近 3 月": "3m", "近 1 年": "1y"}
 GROUPINGS = {"GICS 11 个行业": "sector", "硬科技 / 软件 / 互联网": "theme", "Sharadar 细分行业": "industry"}
 TOP_BARS = 10
+STYLES = {"SPY": ("SPY 市值加权", SPX), "RSP": ("RSP 等权", "#e08a00"),
+          "IWN": ("IWN 罗素 2000 价值", "#0b6b3a"), "IJS": ("IJS 标普 600 价值", "#7b4fc9")}
 
 
 def render_history() -> None:
@@ -166,6 +168,34 @@ fig.add_hline(y=0, line_color="gray", line_width=1)
 fig.update_layout(height=520, margin=dict(l=10, r=10, t=30, b=10), yaxis_title="%", hovermode="x unified",
                   title=title, legend=dict(traceorder="reversed"))
 st.plotly_chart(fig, width="stretch")
+
+st.subheader("市值加权 vs 等权 vs 小盘价值")
+style = {}
+for t in STYLES:
+    s = fetch_close_series(t, years=3)
+    s = s[s.index >= pd.Timestamp(d["start"])]
+    if len(s) > 1:
+        style[t] = (s / s.iloc[0] - 1) * 100
+if {"SPY", "RSP"} <= set(style):
+    gap = style["RSP"].iloc[-1] - style["SPY"].iloc[-1]
+    s1, s2, s3, s4 = st.columns(4)
+    for c, t in zip([s1, s2, s3, s4], STYLES):
+        if t in style:
+            c.metric(STYLES[t][0], f"{style[t].iloc[-1]:+.2f}%")
+    st.caption(f"等权减市值加权 {gap:+.2f} 个百分点：正数 = 大公司在拖后腿（普通成分股比大盘好），负数 = 大公司在扛。"
+               "IWN 含大量亏损小公司，IJS 入选要求盈利为正，两只差得远说明小盘涨跌靠的是垃圾股还是正经公司。")
+    fig = go.Figure()
+    for t, v in style.items():
+        fig.add_scatter(x=v.index, y=v, name=f"{STYLES[t][0]} {v.iloc[-1]:+.1f}%",
+                        line=dict(color=STYLES[t][1], width=3 if t == "SPY" else 2),
+                        hovertemplate="%{x|%Y-%m-%d} %{y:+.1f}%")
+    fig.add_hline(y=0, line_color="gray", line_width=1)
+    fig.update_layout(height=420, margin=dict(l=10, r=10, t=10, b=10), yaxis_title="%", hovermode="x unified")
+    st.plotly_chart(fig, width="stretch")
+    end = min(v.index[-1] for v in style.values())
+    st.caption(f"ETF 复权价，含分红，所以 SPY 和上面不含分红的 S&P 500 蓝线差一点；数据截至 {end:%Y-%m-%d}。")
+else:
+    st.caption("SPY / RSP 价格没取到，这一块先不画。")
 
 
 def bars(s: pd.Series, title: str, fmt: str) -> go.Figure:
