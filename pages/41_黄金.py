@@ -210,19 +210,27 @@ else:
     ca = cb["annual"]
     a_x = [pd.Timestamp(f"{y}-07-01") for y in ca["years"]]
     fig_a = make_subplots(specs=[[{"secondary_y": True}]])
-    day_ms = 86400000
-    if wg:
-        wa = wg["annual"]
-        fig_a.add_trace(go.Bar(x=[pd.Timestamp(f"{y}-07-01") for y in wa["years"]], y=wa["net"],
-                               name="含未公开估算（世界黄金协会）", width=340 * day_ms,
-                               marker=dict(color="rgba(230,145,56,0.45)", line=dict(color="#e69138", width=1)),
-                               customdata=wa["years"],
-                               hovertemplate="%{customdata} 含未公开：%{y:+,.0f} 吨<extra></extra>"),
-                        secondary_y=False)
-    fig_a.add_trace(go.Bar(x=a_x, y=ca["net"], name="央行年度净买卖（吨，公开报告）", width=220 * day_ms,
+    bar_w = 300 * 86400000
+    fig_a.add_trace(go.Bar(x=a_x, y=ca["net"], name="央行年度净买卖（吨，公开报告）", width=bar_w,
                            marker_color=["#2e8b57" if v >= 0 else "#c0392b" for v in ca["net"]],
-                           customdata=ca["years"], hovertemplate="%{customdata}：%{y:+,.0f} 吨<extra></extra>"),
+                           customdata=ca["years"], hovertemplate="%{customdata} 公开报告：%{y:+,.0f} 吨<extra></extra>"),
                     secondary_y=False)
+    if wg:
+        imf = dict(zip(ca["years"], ca["net"]))
+        rows_w = [(y, w, imf[y]) for y, w in zip(wg["annual"]["years"], wg["annual"]["net"]) if y in imf]
+        up = [r for r in rows_w if r[1] > r[2]]
+        down = [r for r in rows_w if r[1] <= r[2]]
+        fig_a.add_trace(go.Bar(x=[pd.Timestamp(f"{y}-07-01") for y, _, _ in up], y=[w - i for _, w, i in up],
+                               base=[i for _, _, i in up], width=bar_w, marker_color="#e69138",
+                               name="未公开部分（世界黄金协会估算）", customdata=[[y, w] for y, w, _ in up],
+                               hovertemplate="%{customdata[0]} 未公开：%{y:+,.0f} 吨，合计 %{customdata[1]:,.0f} 吨<extra></extra>"),
+                        secondary_y=False)
+        fig_a.add_trace(go.Scatter(x=[pd.Timestamp(f"{y}-07-01") for y, _, _ in down], y=[w for _, w, _ in down],
+                                   mode="markers", name="协会估算低于公开报告的年份",
+                                   marker=dict(symbol="line-ew", size=16, line=dict(color="#e69138", width=3)),
+                                   customdata=[y for y, _, _ in down],
+                                   hovertemplate="%{customdata} 协会估算合计：%{y:,.0f} 吨<extra></extra>"),
+                        secondary_y=False)
     fig_a.add_trace(go.Scatter(x=m.index, y=m["gold"], name="金价（右轴，对数）",
                                line=dict(color=GOLD_COLOR, width=1.5)), secondary_y=True)
     fig_a.update_yaxes(title_text="吨", secondary_y=False)
@@ -233,8 +241,9 @@ else:
     st.plotly_chart(fig_a, use_container_width=True)
     st.caption(f"1951 起每年官方黄金持有量变化，绿色净买、红色净卖；{ca['years'][-1]} 年只到 {cl['month']}。"
                "1967-68 伦敦黄金总库为守 35 美元大量抛金，之后到 2008 年大体以卖为主（1999 起有欧洲央行售金协议），"
-               "2009 年起转为净买。橙色宽柱是世界黄金协会估算的央行总买入（2010 起），比绿柱高出的部分是没向 IMF 报的买盘，"
-               "2022 年起每年多出 500-800 吨；2015 年橙柱反而低，是因为中国当年一次补报 604 吨，协会按估计的实际买入时间算，不按补报时间算。")
+               "2009 年起转为净买。叠在绿柱上的橙色是世界黄金协会估算的没向 IMF 报的买盘（2010 起），绿加橙是协会估算的总买入，"
+               "2022 年起每年多出 500-800 吨。橙色短横线是协会估算比公开报告还少的年份（2015、2017、2020），"
+               "两边记账时间不同：IMF 按报上来的月份算，中国 2015 年一次补报 604 吨全记在当年，协会按估计的实际买入时间算。")
 
     cm = pd.DataFrame(cb["monthly"], index=pd.to_datetime(cb["monthly"]["months"])).loc["2000-01-01":]
     fig_m = go.Figure()
