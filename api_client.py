@@ -3791,10 +3791,10 @@ def fetch_crypto_vmd_cta() -> dict:
 # 实盘账本（后端 portfolio_book.py）
 # ==========================================
 @cache_ok(ttl=300)
-def fetch_portfolio_summary() -> dict:
+def fetch_portfolio_summary(book: str = "report") -> dict:
     """份额法净值 + 持仓 + 再平衡目标 + 周报文本。"""
     try:
-        r = requests.get(f"{API_BASE_URL}/api/v1/portfolio/summary", timeout=60)
+        r = requests.get(f"{API_BASE_URL}/api/v1/portfolio/summary", params={"book": book}, timeout=60)
         if r.status_code == 400:
             return {"success": False, "error": r.json().get("detail")}
         r.raise_for_status()
@@ -3804,10 +3804,10 @@ def fetch_portfolio_summary() -> dict:
 
 
 @cache_ok(ttl=60)
-def fetch_portfolio_ledger() -> dict:
+def fetch_portfolio_ledger(book: str = "report") -> dict:
     """交易流水 + 出入金流水。"""
     try:
-        r = requests.get(f"{API_BASE_URL}/api/v1/portfolio/ledger", timeout=30)
+        r = requests.get(f"{API_BASE_URL}/api/v1/portfolio/ledger", params={"book": book}, timeout=30)
         if r.status_code == 400:
             return {"success": False, "error": r.json().get("detail")}
         r.raise_for_status()
@@ -3871,20 +3871,20 @@ def _portfolio_write(method: str, path: str, payload: dict | None = None) -> dic
         return {"success": False, "error": str(e)}
 
 
-def post_portfolio_trade(payload: dict) -> dict:
-    return _portfolio_write("POST", "/api/v1/portfolio/trade", payload)
+def post_portfolio_trade(payload: dict, book: str) -> dict:
+    return _portfolio_write("POST", f"/api/v1/portfolio/trade?book={book}", payload)
 
 
-def delete_portfolio_trade(trade_id: int) -> dict:
-    return _portfolio_write("DELETE", f"/api/v1/portfolio/trade/{int(trade_id)}")
+def delete_portfolio_trade(trade_id: int, book: str) -> dict:
+    return _portfolio_write("DELETE", f"/api/v1/portfolio/trade/{int(trade_id)}?book={book}")
 
 
-def post_portfolio_cash_flow(payload: dict) -> dict:
-    return _portfolio_write("POST", "/api/v1/portfolio/cash_flow", payload)
+def post_portfolio_cash_flow(payload: dict, book: str) -> dict:
+    return _portfolio_write("POST", f"/api/v1/portfolio/cash_flow?book={book}", payload)
 
 
-def delete_portfolio_cash_flow(flow_id: int) -> dict:
-    return _portfolio_write("DELETE", f"/api/v1/portfolio/cash_flow/{int(flow_id)}")
+def delete_portfolio_cash_flow(flow_id: int, book: str) -> dict:
+    return _portfolio_write("DELETE", f"/api/v1/portfolio/cash_flow/{int(flow_id)}?book={book}")
 
 
 def put_portfolio_thesis(ticker: str, payload: dict) -> dict:

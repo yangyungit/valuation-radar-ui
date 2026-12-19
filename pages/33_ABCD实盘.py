@@ -1,7 +1,7 @@
-"""ABCD 实盘：真实交易记录 + 份额法净值 + 再平衡建议。
+"""ABCD 实盘：份额法净值 + 再平衡建议。
 
-账本存后端 SQLite（valuation-radar/data/portfolio.db），净值、均价、再平衡目标
-全在后端 portfolio_book.py 算，这页只负责展示和录入。
+两本账：周报账本（valuation-radar/data/portfolio.db）和实盘账本（data/portfolio_real.db），
+净值、均价、再平衡目标全在后端 portfolio_book.py 算，这页只负责展示和录入。
 """
 
 from datetime import date
@@ -28,20 +28,24 @@ from api_client import (
 
 st.set_page_config(page_title="ABCD 实盘", layout="wide", page_icon="📒")
 
+BOOK_NAMES = {"report": "周报账本", "real": "实盘账本"}
+with st.sidebar:
+    book = st.radio("账本", list(BOOK_NAMES), format_func=BOOK_NAMES.get,
+                    help="周报账本由定投提醒按计划自动记；实盘账本记点了「已买」的和对账改过的")
+    if st.button("🔄 强制刷新"):
+        clear_portfolio_caches()
+        st.rerun()
+    hide_amt = st.checkbox("隐藏金额", value=False)
+
 st.title("📒 ABCD 实盘")
 st.caption(
-    "真实交易记录。净值按基金份额算：入金只加份额不算收益。"
+    f"当前看的是{BOOK_NAMES[book]}。"
+    "净值按基金份额算：入金只加份额不算收益。"
     "ABC 的历史回测见『ABC投资组合』页。D 的操作依据见『BTC 周期 · D 策略』页。"
 )
 
 if IS_PROD_REMOTE:
     st.warning("实盘账本只在本机后端，连远端时只读且大概率拿不到数据")
-
-with st.sidebar:
-    if st.button("🔄 强制刷新"):
-        clear_portfolio_caches()
-        st.rerun()
-    hide_amt = st.checkbox("隐藏金额", value=False)
 
 SLEEVE_COLORS = {"A": "#4fc3e8", "B": "#5cb85c", "C": "#f39c12", "D": "#b04ec8", "现金": "#888"}
 
@@ -76,7 +80,7 @@ def entry_forms() -> None:
                     "date": d.isoformat(), "sleeve": sleeve, "ticker": ticker,
                     "side": side, "qty": qty, "price": price, "fee": fee, "note": note,
                     "broker": broker,
-                })
+                }, book)
                 if res.get("success"):
                     st.success("已记录")
                     st.rerun()
@@ -92,7 +96,7 @@ def entry_forms() -> None:
             note = c4.text_input("备注", key="flow_note")
             if st.form_submit_button("提交出入金"):
                 res = post_portfolio_cash_flow(
-                    {"date": d.isoformat(), "amount": amount, "note": note, "broker": broker})
+                    {"date": d.isoformat(), "amount": amount, "note": note, "broker": broker}, book)
                 if res.get("success"):
                     st.success("已记录")
                     st.rerun()
@@ -101,7 +105,7 @@ def entry_forms() -> None:
 
 
 def ledger_section() -> None:
-    led = fetch_portfolio_ledger()
+    led = fetch_portfolio_ledger(book)
     if not led.get("success"):
         st.caption(f"拿不到流水：{led.get('error', '未知错误')}")
         return
@@ -111,7 +115,7 @@ def ledger_section() -> None:
     c1, c2, c3 = st.columns([1, 1, 4])
     tid = c1.number_input("要删除的 id", min_value=0, step=1, value=0, key="del_trade_id")
     if c2.button("删除交易"):
-        res = delete_portfolio_trade(int(tid))
+        res = delete_portfolio_trade(int(tid), book)
         if res.get("success"):
             st.rerun()
         else:
@@ -125,7 +129,7 @@ def ledger_section() -> None:
     c1, c2, c3 = st.columns([1, 1, 4])
     fid = c1.number_input("要删除的 id", min_value=0, step=1, value=0, key="del_flow_id")
     if c2.button("删除出入金"):
-        res = delete_portfolio_cash_flow(int(fid))
+        res = delete_portfolio_cash_flow(int(fid), book)
         if res.get("success"):
             st.rerun()
         else:
@@ -242,7 +246,7 @@ def watch_section() -> None:
 
 
 def tax_section() -> None:
-    st.markdown("### 个税估算（中国税务居民）")
+    st.markdown("### 个税估算（中国税务居民，按实盘账本）")
     this_year = date.today().year
     t0 = fetch_portfolio_tax(this_year)
     if not t0.get("success"):
@@ -304,7 +308,7 @@ def tax_section() -> None:
             st.markdown(f"- {a}")
 
 
-summary = fetch_portfolio_summary()
+summary = fetch_portfolio_summary(book)
 if not summary.get("success"):
     st.error(f"⚠️ 后端拿不到账本数据：{summary.get('error', '未知错误')}")
     st.stop()
@@ -436,12 +440,13 @@ else:
 
     watch_section()
 
-    st.markdown("### 周报文本")
-    st.code(summary["weekly_text"], language="markdown")
+    if book == "report":
+        st.markdown("### 周报文本")
+        st.code(summary["weekly_text"], language="markdown")
 
 # ---- 录入 ----
 if not IS_PROD_REMOTE:
-    with st.expander("录入", expanded=bool(summary.get("empty", False))):
+    with st.expander(f"录入到{BOOK_NAMES[book]}", expanded=bool(summary.get("empty", False))):
         entry_forms()
     with st.expander("流水与删除"):
         ledger_section()
