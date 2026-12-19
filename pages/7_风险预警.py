@@ -871,8 +871,10 @@ if _hy.get("success"):
     _tier_colors = {"ig": "#5DADE2", "bbb": "#F4D03F", "bb": "#58D68D", "b": "#F39C12", "ccc": "#AF7AC5"}
     if _tiers:
         for _col, _t in zip(st.columns(len(_tiers)), _tiers):
-            _col.metric(_t["name"], f"{_t['latest']:.2f}%", f"较今年最低 +{_t['vs_ytd_min_bp']}bp",
-                        delta_color="inverse", help=f"FRED {_t['series']}，今年最低 {_t['ytd_min']:.2f}%（{_t['ytd_min_date']}）")
+            _col.metric(_t["name"], f"{_t['latest']:.2f}%", f"近 3 年分位 {_t['pct']}%",
+                        delta_color="off", delta_arrow="off",
+                        help=f"FRED {_t['series']}。比近 3 年 {_t['pct']}% 的日子高；"
+                             f"近 3 年最高 {_t['max']:.2f}%（{_t['max_date']}），现在差 {-_t['vs_max_bp']}bp")
 
     _fig_hy = make_subplots(specs=[[{"secondary_y": True}]])
     for _t in _tiers:
@@ -894,10 +896,42 @@ if _hy.get("success"):
         "利差 = 公司债比国债多要的利息。**利差走阔 = 放贷人开始怕违约，是变坏信号。**"
         "按评级从好到差分五档：投资级整体、投资级里最差的 BBB、垃圾债的 BB / B / CCC；红粗线是垃圾债整体平均。"
         "左轴是对数刻度，同样的上下距离 = 同样的涨跌比例，CCC 和投资级差十几倍也能放一张图比。"
-        "看上面一排「较今年最低」，判断坏到了哪一档。"
+        "上面一排「近 3 年分位」= 现在比近 3 年多少比例的日子高。**但近 3 年本身是历史上利差很窄的一段，"
+        "分位高不等于危机水平，长历史看下面穆迪那张图。**"
         "加息 = 环境变紧，但作用滞后 1–2 年，本身不代表已经变坏（2022 加息当年就熊市，1994 加息没衰退）。"
         "和上面月频的 HYG÷LQD 条带分工：那条看趋势破位，这张看利差原值、日频。"
     )
+
+    _long = _hy.get("long_ig", [])
+    if _long:
+        st.markdown(f"#### 📜 投资级利差长历史（穆迪，{_hy['long_start'][:4]} 年起）")
+        for _col, _t in zip(st.columns(len(_long)), _long):
+            _col.metric(_t["name"], f"{_t['latest']:.2f}%", f"{_hy['long_start'][:4]} 年以来分位 {_t['pct']}%",
+                        delta_color="off", delta_arrow="off",
+                        help=f"FRED {_t['series']}，{_hy['long_start'][:4]} 年以来中位数 {_t['median']:.2f}%")
+        _long_colors = {"aaa": "#5DADE2", "baa": "#F4D03F"}
+        _fig_long = go.Figure()
+        for _t in _long:
+            _fig_long.add_trace(go.Scatter(x=_t["dates"], y=_t["values"], name=_t["name"],
+                                           line=dict(color=_long_colors.get(_t["id"], "#888"), width=1.2)))
+        _baa = next((_t for _t in _long if _t["id"] == "baa"), None)
+        if _baa:
+            _fig_long.add_trace(go.Scatter(
+                x=[p["date"] for p in _baa["stress_peaks"]], y=[p["value"] for p in _baa["stress_peaks"]],
+                mode="markers+text", name="历次冲击 Baa 最高点",
+                text=[f"{p['name']} {p['value']:.2f}%" for p in _baa["stress_peaks"]],
+                textposition="top center", textfont=dict(size=10, color="#E74C3C"),
+                marker=dict(color="#E74C3C", size=7)))
+            _fig_long.add_hline(y=_baa["latest"], line=dict(color="#F4D03F", dash="dot", width=1),
+                                annotation_text=f"Baa 现在 {_baa['latest']:.2f}%", annotation_position="bottom right")
+        _fig_long.update_layout(height=360, **_dark_layout)
+        _fig_long.update_yaxes(ticksuffix="%", gridcolor="rgba(255,255,255,0.06)")
+        st.plotly_chart(_fig_long, use_container_width=True, key="risk_long_ig_chart")
+        st.caption(
+            "穆迪老牌公司债收益率 − 10 年期美债，FRED 不限 3 年。Aaa 是最好的公司，Baa 大致对应 BBB。"
+            "口径和上图 ICE 利差不同（ICE 按同期限国债算、扣掉提前赎回权），只用来看现在处在长历史的什么位置，别和上图数字直接比。"
+            "垃圾债各档拉不到 3 年以前的免费数据，这张图只覆盖投资级。"
+        )
 else:
     st.warning(f"高收益债利差加载失败：{_hy.get('error')}")
 
