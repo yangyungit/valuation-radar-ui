@@ -222,11 +222,14 @@ red_df = pd.DataFrame({name: reds[name] for name in reds if _avail[name]}).sort_
 
 with st.sidebar:
     if st.button("🔄 强制刷新（清月线 + 后端缓存）"):
-        from api_client import compute_macro_regime_api as _cmr, fetch_margin_debt as _fmd
+        from api_client import compute_macro_regime_api as _cmr, fetch_ad_line as _fad, \
+            fetch_hy_spread as _fhy, fetch_margin_debt as _fmd
 
         _monthly_close.clear()
         _cmr.clear()
         _fmd.clear()
+        _fad.clear()
+        _fhy.clear()
         st.rerun()
 
 _win = st.radio("时间跨度", ["5Y", "10Y", "全部"], index=1, horizontal=True, key="risk_win")
@@ -864,18 +867,34 @@ if _hy.get("success"):
     _c2.metric("今年最低", f"{_hl['hy_ytd_min']:.2f}%", _hl["hy_ytd_min_date"], delta_color="off", delta_arrow="off")
     _c3.metric("联邦基金利率 DFF", f"{_hl['dff']:.2f}%")
 
+    _tiers = _hy.get("tiers", [])
+    _tier_colors = {"ig": "#5DADE2", "bbb": "#F4D03F", "bb": "#58D68D", "b": "#F39C12", "ccc": "#AF7AC5"}
+    if _tiers:
+        for _col, _t in zip(st.columns(len(_tiers)), _tiers):
+            _col.metric(_t["name"], f"{_t['latest']:.2f}%", f"较今年最低 +{_t['vs_ytd_min_bp']}bp",
+                        delta_color="inverse", help=f"FRED {_t['series']}，今年最低 {_t['ytd_min']:.2f}%（{_t['ytd_min_date']}）")
+
     _fig_hy = make_subplots(specs=[[{"secondary_y": True}]])
-    _fig_hy.add_trace(go.Scatter(x=_hy["dates"], y=_hy["hy"], name="高收益债利差",
-                                 line=dict(color="#E74C3C", width=1.6)), secondary_y=False)
+    for _t in _tiers:
+        _fig_hy.add_trace(go.Scatter(x=_hy["dates"], y=_t["values"], name=_t["name"],
+                                     line=dict(color=_tier_colors.get(_t["id"], "#888"), width=1)),
+                          secondary_y=False)
+    _fig_hy.add_trace(go.Scatter(x=_hy["dates"], y=_hy["hy"], name="高收益债整体",
+                                 line=dict(color="#E74C3C", width=2)), secondary_y=False)
     _fig_hy.add_trace(go.Scatter(x=_hy["dates"], y=_hy["dff"], name="联邦基金利率 DFF",
                                  line=dict(color="#95A5A6", width=1.2), line_shape="hv"), secondary_y=True)
-    _fig_hy.update_layout(height=320, **_dark_layout)
-    _fig_hy.update_yaxes(ticksuffix="%", gridcolor="rgba(255,255,255,0.06)", secondary_y=False)
+    _fig_hy.update_layout(height=420, **_dark_layout)
+    _hy_ticks = [0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8, 12, 16]
+    _fig_hy.update_yaxes(type="log", tickvals=_hy_ticks, ticktext=[f"{v:g}%" for v in _hy_ticks],
+                         gridcolor="rgba(255,255,255,0.06)", secondary_y=False)
     _fig_hy.update_yaxes(ticksuffix="%", showgrid=False, secondary_y=True)
     st.plotly_chart(_fig_hy, use_container_width=True, key="risk_hy_spread_chart")
     st.caption(
-        f"数据截至 {_hl['date']}。FRED 的 BAMLH0A0HYM2 只公开最近 3 年（本图从 {_hl['hy_start']} 起），更早历史拿不到。"
-        "利差 = 垃圾债比国债多要的利息。**利差走阔 = 放贷人开始怕违约，是变坏信号。**"
+        f"数据截至 {_hl['date']}。FRED 的 ICE BofA 利差序列只公开最近 3 年（本图从 {_hl['hy_start']} 起），更早历史拿不到。"
+        "利差 = 公司债比国债多要的利息。**利差走阔 = 放贷人开始怕违约，是变坏信号。**"
+        "按评级从好到差分五档：投资级整体、投资级里最差的 BBB、垃圾债的 BB / B / CCC；红粗线是垃圾债整体平均。"
+        "左轴是对数刻度，同样的上下距离 = 同样的涨跌比例，CCC 和投资级差十几倍也能放一张图比。"
+        "看上面一排「较今年最低」，判断坏到了哪一档。"
         "加息 = 环境变紧，但作用滞后 1–2 年，本身不代表已经变坏（2022 加息当年就熊市，1994 加息没衰退）。"
         "和上面月频的 HYG÷LQD 条带分工：那条看趋势破位，这张看利差原值、日频。"
     )
