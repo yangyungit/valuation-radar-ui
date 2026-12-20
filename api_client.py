@@ -3851,6 +3851,27 @@ def fetch_portfolio_tax(year: int) -> dict:
         return {"success": False, "error": str(e)}
 
 
+@st.cache_data(ttl=3600)
+def _fetch_high_vol_cached(book: str) -> dict:
+    r = requests.get(f"{API_BASE_URL}/api/v1/risk/high_vol", params={"book": book}, timeout=120)
+    r.raise_for_status()
+    d = r.json()
+    if not d.get("success"):
+        raise RuntimeError(d.get("error") or "high_vol 返回失败")
+    return d
+
+
+def fetch_high_vol(book: str = "real", refresh: bool = False) -> dict:
+    """高波动风控名单：月末一年波动排进大公司前 20% → 建议半仓。"""
+    try:
+        if refresh:
+            _fetch_high_vol_cached.clear()
+            requests.get(f"{API_BASE_URL}/api/v1/risk/high_vol", params={"book": book, "refresh": 1}, timeout=120)
+        return _fetch_high_vol_cached(book)
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
 def clear_portfolio_caches() -> None:
     fetch_portfolio_tax.clear()
     fetch_portfolio_summary.clear()
